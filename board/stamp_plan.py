@@ -39,9 +39,18 @@ class StampConfig:
     stamp_behind_camera_cm: float = 10.0  # the stamp's centre, behind the lens along Pupper's centreline
     stamp_left_of_camera_cm: float = 0.0  # ... and to Pupper's left of it (right: negative)
     crouch_trick: str = "push_up"  # the trick that presses the stamp down, and ends standing
+    crouch_hold_s: float = 2.0  # how long a crouch trick that stays down (stamp_press) holds the stamp on the paper
+    crouch_shift_cm: float = 0.0  # how far the crouch moves the stamp back (towards Pupper's tail) from where it stood
+    fix_before_crouch: bool = False  # move by what the look just before the crouch says (False: only log it)
+    turn_left_before_crouch_deg: float = 0.0  # a fixed turn left right before crouching (Pupper ends its walks turned right)
     blind_max_cm: float = 30.0  # the longest forward walk without a fresh look
     blind_target_cm: float = 22.0  # when farther than blind_max, walk until this much is left, then look
     lateral_tolerance_cm: float = 1.5  # line the stamp up with the cell to within this, sideways
+    forward_tolerance_cm: float = 1.5  # ... and forward/back (steering by the USB camera: it looks right up to the crouch)
+    steer_camera: str = "own"  # "usb": steer by the USB camera when it sees the board (else the fisheye), "own": the fisheye
+    usb_ahead_of_fisheye_cm: float = 0.0  # how far the USB camera's lens is ahead of the fisheye's (the stamp is measured from the fisheye's)
+    usb_yaw_deg: float = 0.0  # how far the USB camera looks left of Pupper's walking direction
+    max_fine_moves: int = 6  # steering by the USB camera: the most small moves to line the stamp up, after walking in
     yaw_tolerance_deg: float = 4.0  # and face the board squarely to within this
     max_steps: int = 8  # looks before giving up
     # Closed-loop steering (lab/board_game.py): walk in chunks, looking after each, steering as it walks.
@@ -153,9 +162,20 @@ def pose_from_board(R: np.ndarray, t: np.ndarray, camera_yaw_deg: float = 0.0) -
     return Pose(float(c[0]), float(c[1]), rotate(h, -camera_yaw_deg), float(-c[2]))
 
 
+def mean_pose(poses: list[Pose]) -> Pose:
+    """The average of several looks at the same pose (one frame's pose is noisy): the
+    positions and heights averaged, the headings as unit vectors."""
+    h = np.sum([p.heading for p in poses], axis=0)
+    h = h / max(np.linalg.norm(h), 1e-9)
+    return Pose(float(np.mean([p.x for p in poses])), float(np.mean([p.y for p in poses])), h,
+                float(np.mean([p.height_cm for p in poses])))
+
+
 def stamp_point(pose: Pose, cfg: StampConfig) -> np.ndarray:
-    """Where the stamp would land if Pupper crouched right now."""
-    return pose.xy - pose.heading * cfg.stamp_behind_camera_cm + left_of(pose.heading) * cfg.stamp_left_of_camera_cm
+    """Where the stamp would land if Pupper crouched right now: the stamp's place under the
+    standing body, moved back by what the crouch shifts it."""
+    behind = cfg.stamp_behind_camera_cm + cfg.crouch_shift_cm
+    return pose.xy - pose.heading * behind + left_of(pose.heading) * cfg.stamp_left_of_camera_cm
 
 
 FACING = np.array([0.0, -1.0])  # squarely towards the far edge

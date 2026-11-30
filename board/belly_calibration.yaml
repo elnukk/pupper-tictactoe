@@ -1,0 +1,11 @@
+# Written by board/belly.py --calibrate: where the stamp lands, seen from the belly camera.
+# 2026-11-29: 0.84 ahead / -0.34 left (a real X read by eye, trip 20261129-211018), then shifted by
+# the average miss of the next two stamps measured by eye (cells 4 and 1: 1.8 cm short, 0.8 cm right
+# of where Pupper aimed). Refine with more measured stamps: shift by their average miss again.
+ahead_cm: -0.96
+left_cm: -1.14
+samples:
+- ahead_cm: -0.96
+  left_cm: -1.14
+  how: 0.84/-0.34 from trip 20261129-211018's X, shifted by the eye-measured misses of trips 213204 and 213434
+  date: 2026-11-29 21:40

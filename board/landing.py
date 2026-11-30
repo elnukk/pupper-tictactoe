@@ -18,11 +18,11 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from board_vision import INK_CONTRAST, TOPDOWN_PX_PER_CM
+from board_vision import INK_CONTRAST, MARK_MIN_CM2, STAMP_CM, TOPDOWN_PX_PER_CM
 from layout import Layout
 
 SEARCH_CELLS = 1.6  # look this many cells around the target (a miss by a whole cell is still found)
-MIN_INK_CM2 = 1.5  # less new ink than this isn't a stamp (noise, a shadow's edge)
+MIN_INK_CM2 = max(MARK_MIN_CM2, 0.3)  # less new ink than this isn't a stamp (noise, a shadow's edge): the 17 mm stamp leaves ~0.6
 ALIGN_CM = 0.6  # the two readings place the board this close: old ink grown by this much doesn't count as new
 
 
@@ -49,7 +49,8 @@ def ink_mask(top: np.ndarray) -> np.ndarray:
 
 
 def find_landing(before: np.ndarray | None, after: np.ndarray | None, layout: Layout,
-                 target: tuple[float, float]) -> Landing | None:
+                 target: tuple[float, float], search_cm: float | None = None) -> Landing | None:
+    """The new X near target (within search_cm; default SEARCH_CELLS cells), or None."""
     if before is None or after is None or before.shape != after.shape:
         return None
     p = TOPDOWN_PX_PER_CM
@@ -58,18 +59,19 @@ def find_landing(before: np.ndarray | None, after: np.ndarray | None, layout: La
     new = ink_mask(after) & (old == 0)
     new = cv2.morphologyEx(new.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     tx, ty = target
-    r = SEARCH_CELLS * layout.cell
+    r = search_cm if search_cm is not None else SEARCH_CELLS * layout.cell
     x0, x1 = max(0, int((tx - r) * p)), min(new.shape[1], int((tx + r) * p))
     y0, y1 = max(0, int((ty - r) * p)), min(new.shape[0], int((ty + r) * p))
     win = new[y0:y1, x0:x1]
     n, labels, stats, _ = cv2.connectedComponentsWithStats(win, connectivity=8)
     if n <= 1:
         return None
-    # The stamp is the biggest new blob, with any blobs right next to it (an X broken by a grid line).
+    # The stamp is the biggest new blob, with any blobs right next to it (an X broken by a grid line):
+    # within half the stamp's width, so slivers along a nearby line don't pull its middle away.
     big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     keep = np.zeros_like(win, dtype=bool)
     bx, by, bw, bh = (stats[big, i] for i in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
-    pad = int(0.25 * layout.cell * p)
+    pad = int(0.5 * STAMP_CM * p)
     for i in range(1, n):
         x, y, w, h = (stats[i, j] for j in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
         if x < bx + bw + pad and x + w > bx - pad and y < by + bh + pad and y + h > by - pad:

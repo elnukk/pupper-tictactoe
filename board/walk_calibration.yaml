@@ -1,7 +1,7 @@
 # Written by board/calibrate_walk.py: how far Pupper's timed walks really go.
 forward:
   speed: 0.2
-  rate: 25.1
+  rate: 28.87  # scaled by hand x1.15 (measured 25.1): in the stamping trips of 2026-11-28/29 forward steps went ~1.15x as far as asked
   offset: -0.25
 sideways:
   speed: 0.2

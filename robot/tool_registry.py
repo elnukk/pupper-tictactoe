@@ -92,8 +92,8 @@ def _in_lab_order(tools: list[Tool]) -> list[Tool]:
 
 
 def TRICK_NAMES(robot: Robot) -> list:
-    """enum: the installed tricks."""
-    return list(robot.tricks)
+    """enum: the installed tricks (not the hidden ones: other behaviors play those)."""
+    return [name for name, t in robot.tricks.items() if not t.hidden]
 
 
 def ACTION_IDS(robot: Robot) -> list:
@@ -102,7 +102,7 @@ def ACTION_IDS(robot: Robot) -> list:
 
 
 def _trick_list(robot: Robot) -> str:
-    return "\n".join(f'- "{name}": {t.description}' for name, t in robot.tricks.items())
+    return "\n".join(f'- "{name}": {t.description}' for name, t in robot.tricks.items() if not t.hidden)
 
 
 def _action_list(robot: Robot) -> str:

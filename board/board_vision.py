@@ -37,17 +37,23 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "robot"))
 from fisheye_converter import DoubleSphereModel, load_camera_model  # noqa: E402
 
-from layout import ARUCO_DICT, MARKER_IDS, Layout  # noqa: E402
+from layout import ARUCO_DICT, EXTENSION_IDS, MARKER_IDS, Layout  # noqa: E402
+
+ALL_IDS = (*MARKER_IDS, *EXTENSION_IDS)  # the board's markers and the extension sheet's
 
 CAMERA_PARAMS = HERE.parent / "robot" / "camera_params.yaml"
 
 TOPDOWN_PX_PER_CM = 20.0  # the top-down board image
 INK_CONTRAST = 0.9  # a pixel this much darker than the paper around it is ink
-EMPTY_BELOW = 0.05  # a cell with less ink than this (fraction of its inside) is empty
+EMPTY_BELOW = 0.05  # a cell with less ink than this (fraction of its inside) has no big mark...
+STAMP_CM = 1.7  # ... but Pupper's stamp is only this wide: its X has about 0.6 cm2 of ink
+MARK_MIN_CM2 = 0.25  # a mark clear of the cell's edges with this much ink counts too (empty cells read ~0)
+SPECK_PX = 3  # ink specks smaller than this (top-down px, ~1.5 mm) are noise, not part of a mark
 SHAPE_INSET = 0.1  # the shape is judged over more of the cell than the empty test (marks wander)
 SHAPE_INSET_O = 0.06  # ... and, for an O that wanders further, nearly all of it (only its ring is looked for)
 O_HOLE_ABOVE = 0.015  # paper enclosed by ink, as a fraction of the cell's area: an O
 X_CENTRE_ABOVE = 0.6  # ink at a mark's own centroid: an X's crossing (Xs ~0.9+, Os ~0.35 or less)
+X_CENTRE_SIZE = 0.12  # ... in a box this fraction of the mark's own size each way (at most a tenth of the cell)
 CELL_INSET = 0.2  # ignore this fraction of the cell on each side (grid lines, misalignment)
 MIN_CELL_PX = 11  # a cell smaller than this in the raw frame (either way) is too blurry to call: "?"
 
@@ -140,7 +146,8 @@ def _shape(ink: np.ndarray, cell_px: float) -> tuple[float, float]:
     arms and a blurred grid line can close a sliver, so the centre ink decides
     first). The mask's edge is cleared, so strokes can't close a hole with the
     grid lines there. centre ink: how much ink is near the mark's own centroid (not the
-    cell's centre): high where an X's strokes cross, low in an O's middle.
+    cell's centre): high where an X's strokes cross, low in an O's middle. It's judged in a
+    box that scales with the mark's own size, so the stamp's small X reads like a big one.
     """
     if not ink.any():
         return 0.0, 0.0
@@ -152,10 +159,25 @@ def _shape(ink: np.ndarray, cell_px: float) -> tuple[float, float]:
     cv2.floodFill(outside, None, (0, 0), 0)  # paper reachable from the edge isn't enclosed
     hole = float(np.count_nonzero(outside)) / (cell_px * cell_px)
     ys, xs = np.nonzero(ink)
-    r = max(2, int(cell_px * 0.1))
+    size = max(int(np.ptp(xs)), int(np.ptp(ys))) + 1
+    r = max(2, min(int(cell_px * 0.1), int(size * X_CENTRE_SIZE)))
     cy, cx = int(ys.mean()), int(xs.mean())
     mid = ink[max(0, cy - r):cy + r, max(0, cx - r):cx + r]
     return hole, float(mid.mean()) if mid.size else 0.0
+
+
+def _clear_of_edges(ink: np.ndarray) -> np.ndarray:
+    """The ink pieces in a window that don't touch its edge, specks dropped: a mark inside
+    the cell, not a grid line blurred in from the side or a neighbour's mark hanging over."""
+    m = cv2.morphologyEx(ink.astype(np.uint8), cv2.MORPH_OPEN, np.ones((SPECK_PX, SPECK_PX), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    h, w = m.shape
+    keep = np.zeros((h, w), bool)
+    for i in range(1, n):
+        x, y, bw, bh = (int(stats[i, j]) for j in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
+        if x > 0 and y > 0 and x + bw < w and y + bh < h:
+            keep |= labels == i
+    return keep
 
 
 # ----------------------------------------------------------------------------- results
@@ -179,6 +201,22 @@ class Cell:
             return None
         x, y, z = self.camera_xyz_cm
         return math.degrees(math.atan2(x, z)), math.degrees(math.atan2(y, math.hypot(x, z)))
+
+
+@dataclass
+class Located:
+    """Where the camera is on the board (BoardReader.locate): no cells, just the pose."""
+
+    R: np.ndarray  # board -> camera: a board point p (cm, z = 0 on the floor) is at R @ p + t
+    t: np.ndarray
+    markers: list[int]  # the marker ids it's from
+    rms_px: float  # how well they fit together: the markers' reprojection error, px
+
+    def floor_point(self, ray: np.ndarray) -> np.ndarray:
+        """Where a ray from the camera (camera frame) meets the floor, board cm (x, y)."""
+        c = -self.R.T @ self.t
+        d = self.R.T @ np.asarray(ray, np.float64)
+        return (c + d * (-c[2] / d[2]))[:2]
 
 
 @dataclass
@@ -244,16 +282,71 @@ class BoardReader:
     # below the lens, bent too much at the edge of the fisheye to read in the raw frame.
     STEEP_VIEWS = [(0, 70, 90), (0, 82, 90), (-30, 70, 90), (30, 70, 90)]  # (right, down, field of view) degrees
 
-    def _detect(self, gray: np.ndarray) -> dict[int, np.ndarray]:
+    def _detect(self, gray: np.ndarray, ids=MARKER_IDS) -> dict[int, np.ndarray]:
         # A white margin round the frame: a marker right at its edge has no white
         # around it there, and the detector needs that to find the marker's outline.
         pad = max(8, min(gray.shape[:2]) // 25)
         padded = cv2.copyMakeBorder(gray, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
-        corners, ids, _ = self.detector.detectMarkers(padded)
-        if ids is None:
+        corners, found, _ = self.detector.detectMarkers(padded)
+        if found is None:
             return {}
         return {int(i): c.reshape(4, 2).astype(np.float64) - pad
-                for i, c in zip(ids.ravel(), corners) if int(i) in MARKER_IDS}
+                for i, c in zip(found.ravel(), corners) if int(i) in ids}
+
+    def _search_views(self) -> list[tuple[list[float], float]]:
+        """(direction, field of view) of the zoomed views to look for markers in."""
+        views = [([math.sin(math.radians(r)), math.sin(math.radians(d)), 1.0], 70) for r, d in self.SEARCH_VIEWS]
+        views += [([math.sin(math.radians(r)) * math.cos(math.radians(d)), math.sin(math.radians(d)),
+                    math.cos(math.radians(r)) * math.cos(math.radians(d))], fov) for r, d, fov in self.STEEP_VIEWS]
+        return views
+
+    def _model_for(self, frame: np.ndarray) -> DoubleSphereModel:
+        h, w = frame.shape[:2]
+        if self.model is None or (self.model.width, self.model.height) != (w, h):
+            self.model = load_model(self.camera_params, w, h)
+        return self.model
+
+    def locate(self, frame: np.ndarray, ids=ALL_IDS) -> "Located | None":
+        """Where the camera is on the board, from whichever of these markers it sees (the board's,
+        the extension sheet's): no cells read, so it works when the board itself is under Pupper.
+        None with fewer than two markers. A marker that disagrees with the others (bent, or not
+        where layout.py has it) is left out."""
+        model = self._model_for(frame)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        known = {mid: unproject(model, c[:, 0], c[:, 1])[0] for mid, c in self._detect(gray, ids).items()}
+        if len(known) < 2:
+            for direction, fov in self._search_views():
+                cam = VirtualCamera.looking_at(direction, fov, 600)
+                for mid, c in self._detect(cam.render(gray, model), ids).items():
+                    known.setdefault(mid, cam.rays(c))
+                if len(known) >= 2:
+                    break
+        known = {mid: r for mid, r in known.items() if np.all(r[:, 2] > 0.05)}  # (in front of the lens)
+        if len(known) < 2:
+            return None
+        return self._solve(known, model.fx)
+
+    def _solve(self, known: dict[int, np.ndarray], fx: float) -> "Located | None":
+        """The camera's pose from the markers' corner rays (camera frame), dropping a marker that
+        doesn't fit the others (up to twice, keeping at least two)."""
+        ids = sorted(known)
+        eye = np.eye(3)
+        for _ in range(3):
+            obj = np.concatenate([np.hstack([self.layout.marker_corners(i), np.zeros((4, 1))]) for i in ids])
+            rays = np.concatenate([known[i] for i in ids])
+            img = rays[:, :2] / rays[:, 2:3]  # ideal pinhole image, focal length 1
+            ok, rvec, tvec = cv2.solvePnP(obj, img, eye, None, flags=cv2.SOLVEPNP_IPPE)
+            if not ok:
+                return None
+            rvec, tvec = cv2.solvePnPRefineLM(obj, img, eye, None, rvec, tvec)
+            proj, _ = cv2.projectPoints(obj, rvec, tvec, eye, None)
+            err = np.linalg.norm(proj.reshape(-1, 2) - img, axis=1).reshape(len(ids), 4).mean(axis=1) * fx  # px, per marker
+            worst = int(np.argmax(err))
+            if len(ids) >= 3 and err[worst] > max(3.0, 3.0 * float(np.median(err))):
+                ids = ids[:worst] + ids[worst + 1:]
+                continue
+            break
+        return Located(cv2.Rodrigues(rvec)[0], tvec.ravel(), ids, float(np.sqrt(np.mean(err ** 2))))
 
     def read(self, frame: np.ndarray) -> Reading:
         h, w = frame.shape[:2]
@@ -262,20 +355,20 @@ class BoardReader:
         model = self.model
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
 
-        # 1. markers in the raw frame, else in zoomed views. Each marker is kept as
-        # the rays to its 4 corners, so a view that loses it still knows where it is.
+        # 1. markers in the raw frame, and in zoomed views while that shows fewer than two (a
+        # marker bent at the fisheye's edge, or with little white round it, e.g. tape close by,
+        # can hide from the raw frame: 2026-11-29 one did, a zoomed view found it). Each marker
+        # is kept as the rays to its 4 corners, so a view that loses it still knows where it is.
         known: dict[int, np.ndarray] = {}
         raw = self._detect(gray)
         for mid, c in raw.items():
             known[mid] = unproject(model, c[:, 0], c[:, 1])[0]
-        if not known:
-            views = [([math.sin(math.radians(r)), math.sin(math.radians(d)), 1.0], 70) for r, d in self.SEARCH_VIEWS]
-            views += [([math.sin(math.radians(r)) * math.cos(math.radians(d)), math.sin(math.radians(d)),
-                        math.cos(math.radians(r)) * math.cos(math.radians(d))], fov) for r, d, fov in self.STEEP_VIEWS]
-            for direction, fov in views:
+        if len(known) < 2:
+            for direction, fov in self._search_views():
                 cam = VirtualCamera.looking_at(direction, fov, 600)
-                known = {mid: cam.rays(c) for mid, c in self._detect(cam.render(gray, model)).items()}
-                if known:
+                for mid, c in self._detect(cam.render(gray, model)).items():
+                    known.setdefault(mid, cam.rays(c))
+                if len(known) >= 2:
                     break
             if not known:
                 return Reading(False, "no board markers in view", debug={"raw": frame})
@@ -463,8 +556,20 @@ class BoardReader:
                 # The shape, over more of the cell: hand-drawn marks are rarely centred.
                 wide = half * (1 - 2 * SHAPE_INSET)
                 shape = ink[int((cy - wide) * p):int((cy + wide) * p), int((cx - wide) * p):int((cx + wide) * p)]
-                hole, mid_frac = _shape(shape, self.layout.cell * p)
+                # A small mark (the stamp's X) is too little ink for the empty test above, and may
+                # sit off-centre: look for one clear of the edges over nearly all of the cell.
+                w2 = half * (1 - 2 * SHAPE_INSET_O)
+                small = None
                 if frac < EMPTY_BELOW:
+                    whole = ink[int((cy - w2) * p):int((cy + w2) * p), int((cx - w2) * p):int((cx + w2) * p)]
+                    clear = _clear_of_edges(whole) if whole.size else np.zeros((0, 0), bool)
+                    if clear.sum() / (p * p) >= MARK_MIN_CM2:
+                        small = clear
+                if small is not None:
+                    hole, mid_frac = _shape(small, self.layout.cell * p)
+                else:
+                    hole, mid_frac = _shape(shape, self.layout.cell * p)
+                if frac < EMPTY_BELOW and small is None:
                     mark = "."
                 elif mid_frac > X_CENTRE_ABOVE:  # ink at the mark's own centre: the strokes cross
                     mark = "X"

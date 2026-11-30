@@ -251,6 +251,57 @@ def limits():
     return LIMITS.__dict__
 
 
+# ------------------------------------------------------------------ stamping tests (board/stamp_test.py)
+class StampCell(BaseModel):
+    cell: int = Field(..., ge=1, le=9, description="1-9, from Pupper's side")
+    hold: bool = Field(False, description="stand still over the cell before crouching until /board/continue")
+
+
+class BoardPose(BaseModel):
+    x: float
+    y: float
+    heading_deg: float
+
+
+@app.get("/board/pose")
+async def board_pose():
+    """Where Pupper is on the board (an averaged look with its own camera)."""
+    return await behaviors.stamp_test_pose(T())
+
+
+@app.post("/board/stamp")
+async def board_stamp(req: StampCell):
+    return (await behaviors.stamp_test_start(T(), req.cell - 1, req.hold)).as_dict()
+
+
+class Nudge(BaseModel):
+    forward: float = 0.0  # m/s
+    left: float = 0.0  # m/s
+    turn: float = 0.0  # deg/s, left positive
+    seconds: float = 0.3
+
+
+@app.post("/board/nudge")
+async def board_nudge(req: Nudge):
+    """A timed move at any (gentle) speed, for measuring Pupper's smallest moves (board/belly.py --steps)."""
+    return (await behaviors.stamp_test_nudge(T(), req.forward, req.left, req.turn, req.seconds)).as_dict()
+
+
+@app.post("/board/continue")
+async def board_continue():  # (async: it wakes the stamping job on the event loop)
+    return behaviors.stamp_test_continue().as_dict()
+
+
+@app.post("/board/go_home")
+async def board_go_home(req: BoardPose):
+    return (await behaviors.stamp_test_go_home(T(), req.x, req.y, req.heading_deg)).as_dict()
+
+
+@app.get("/board/test_status")
+def board_test_status():
+    return behaviors.stamp_test_status(T())
+
+
 # ------------------------------------------------------------------ sensing
 # What Gemini sees: the fisheye frame undistorted to an equirectangular view, as
 # Lab 5 hands the person detector (same lens model, FOV and 700-pixel width), so
@@ -305,6 +356,23 @@ def camera_board():
     if jpeg is None:
         return Response(status_code=503, content="no board camera frame yet (starting, or busy in another program)")
     return Response(content=jpeg, media_type="image/jpeg")
+
+
+@app.get("/camera/board/full")
+def camera_board_full():
+    """One fresh full-size frame from the USB board camera (board/measure_extension.py: the
+    server has the camera while it runs)."""
+    import sys
+    if str(BOARD_DIR) not in sys.path:
+        sys.path.append(str(BOARD_DIR))
+    import usb_camera
+    if not usb_camera.available():
+        return Response(status_code=503, content="the USB board camera isn't plugged in")
+    got = usb_camera.frames(1)
+    if not got:
+        return Response(status_code=503, content="no board camera frame (busy in another program?)")
+    ok, jpeg = cv2.imencode(".jpg", got[0], [cv2.IMWRITE_JPEG_QUALITY, 95])
+    return Response(content=jpeg.tobytes(), media_type="image/jpeg")
 
 
 @app.get("/camera/raw")

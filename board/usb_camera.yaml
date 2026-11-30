@@ -1,13 +1,15 @@
 # The ELP 16MP USB camera's lens (board/usb_camera.py), in board_vision's lens
 # model. xi = 0 and alpha = 0 make it a plain pinhole lens (no fisheye).
 #
-# fx/fy are a first guess (about 85 degrees across). Reading the board doesn't
-# depend on them; only the board's distance and pose (stamping) do.
-rotate_deg: 180  # mounted upside down (above Pupper's fisheye): every frame is turned this much (0 or 180)
+# fx/fy measured 2026-11-29 from the board's marker corners in two frames (726 and 778
+# alone, 777 together; the first guess, 1100, made every distance ~40% too big): about
+# 106 degrees across. Reading the board doesn't depend on them; its distance and pose do.
+mount: belly  # under Pupper looking straight down, the picture's top towards its front (board/belly.py); front: looking at the board
+rotate_deg: 0  # every frame is turned this much (0 or 180): 180 when mounted upside down (it was, above the fisheye, until 2026-11-29)
 size: [2048, 1536]  # the frame size these numbers are for; other sizes are scaled
 camera_params:
-  fx: 1100.0
-  fy: 1100.0
+  fx: 775.0
+  fy: 775.0
   cx: 1023.5
   cy: 767.5
   xi: 0.0

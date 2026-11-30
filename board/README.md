@@ -15,6 +15,8 @@ and plays X by walking a stamp under its chest over a cell and crouching.
 | `stamp_plan.py` | where Pupper stands on the board, and how to walk the stamp over a cell |
 | `stamp.yaml` | where the stamp is mounted, and stamping on/off |
 | `calibrate_walk.py` | measures how far Pupper's timed walks go, into `walk_calibration.yaml` |
+| `stamp_test.py` | stamps a list of cells one after another (back to the start in between) and records where each touched |
+| `trips.py` | every stamping trip: where it landed, and each look and move (`--steps`) |
 | `test_board_vision.py`, `test_tictactoe.py`, `test_stamp.py` | desk tests (no robot) |
 
 Gemini's tools (`new_game`, `look_at_board`, `pupper_move`) are in `lab/board_game.py`.
@@ -23,6 +25,13 @@ Gemini's tools (`new_game`, `look_at_board`, `pupper_move`) are in `lab/board_ga
 
     python3 board/make_board.py --paper a3 --scale 1.4         # the A3 board (board_a3_x1.4.pdf): use this one
     python3 board/make_board.py                                # Letter, cells 5.3 cm (no stamping)
+    python3 board/make_board.py --paper a3 --scale 1.4 --extension   # the extension sheet (extension_a3_x1.4.pdf)
+
+The extension is a second A3 sheet (landscape) with three bigger markers (ids 4-6),
+laid beyond the board's far side: its bottom edge against the far edge of the board's
+paper, its two printed lines in line with the paper's sides. Standing over the grid to
+stamp, Pupper's cameras no longer see the board's own markers; the extension's are still
+17-40 cm ahead. Tape the joint from underneath, so no tape comes near marker 0 or 1.
 
 Print at 100% (never "fit to page") and measure a corner square: 5.9 cm on the
 A3 board (4.2 cm times the scale). Everything defaults to the A3 board (scale
@@ -74,7 +83,8 @@ Each of Pupper's moves (`pupper_move`, one queued job; "stop" cancels it):
    line with the cell, looking again after each correction.
 3. Walk closer while the board is in view, then the last stretch (up to
    `blind_max_cm`) blind: by then the board is under Pupper.
-4. Crouch (`push_up`), back off the same distance, and look: the X must be in
+4. Crouch (`stamp_press`: the `push_up` held at its lowest point for `crouch_hold_s`,
+   see `tricks/stamp_press`), back off the same distance, and look: the X must be in
    the cell. A stamp that slipped into another empty cell counts as Pupper's
    move there; one that left no X, Pupper asks the person to draw.
 
@@ -95,8 +105,48 @@ To set it up:
    It prints how much the moves vary: about the error of a blind stamp. Up to
    about 2.5 cm lands inside an A3 cell.
 4. Set `enabled: true` in `stamp.yaml`. It is read on every move: no restart.
+5. Test it: `python3 board/stamp_test.py --cells 1 4 9 3 5`. Pupper holds over each cell
+   before crouching so you can measure the stamp by eye; the summary says how many landed
+   in their cell, the average miss (a bias to fix) and the spread (the walk).
 
 Until then Pupper asks the person to draw its X.
+
+### Steering by the belly camera (`steer_camera: belly`, `mount: belly` in `usb_camera.yaml`)
+
+The USB camera under Pupper, looking straight down (the picture's top towards Pupper's front),
+sees the whole grid from about 13 cm up at ~60 px per cm. `board/belly.py` finds the grid's four
+inner crossings (the middle square's corners) and from them where the camera is, to a fraction
+of a mm. The fisheye walks Pupper onto the board; once the grid is under the belly camera, it
+steers: small moves until the stamp's landing spot is within `forward_tolerance_cm` /
+`lateral_tolerance_cm` of the cell's middle. After the crouch, still over the cell, it finds the
+new X with the same camera, then backs off.
+
+    python3 board/belly.py --watch       # where the camera is over the grid, live (move Pupper by hand)
+    python3 board/belly.py --calibrate   # stamp once in place: learn where the stamp lands (do it 2-3 times)
+
+Calibrate with Pupper standing over the board, its stamp over empty paper and inked: it crouches
+once, stands up, finds the new X, and saves where it landed from where the camera stood
+(`board/belly_calibration.yaml`, the median of the last 10). Until it's calibrated, the fisheye
+steers. With the USB camera on the belly, the board is read with the fisheye.
+
+### Steering by the USB camera (`steer_camera: usb` in `stamp.yaml`)
+
+The USB camera, mounted on Pupper below the fisheye and tilted about 40-55 degrees down, is
+sharp enough to steer by, and with the extension sheet laid it keeps markers in view right up
+to the crouch. Pupper then looks after every move and lines the stamp up to within
+`forward_tolerance_cm` / `lateral_tolerance_cm` before crouching (a move shorter than its
+shortest step, ~8 cm forward, it makes by backing off a step and coming back in one). While
+crouched it looks once more: where the stamp touches, and how far the crouch moved it
+(`python3 board/trips.py --steps`). If the USB camera can't see the board at the start, the
+fisheye steers, as before.
+
+1. Lay both sheets flat (tape round their edges, at least 1 cm from any black square).
+2. Stand Pupper on its side of the board with its USB camera about over the board's near edge,
+   and measure where the extension sheet really lies (saved to `board/extension.yaml`):
+
+       python3 board/measure_extension.py
+
+   Measure again whenever a sheet moves.
 
 ## Range and accuracy (desk tests, not yet measured on the robot)
 

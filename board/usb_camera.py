@@ -46,6 +46,19 @@ def _rotation() -> int | None:
 ROTATE = _rotation()
 
 
+def _mount() -> str:
+    """usb_camera.yaml's mount: front (on Pupper's head, or anywhere looking at the board) or belly
+    (under Pupper, looking straight down: it steers the stamp, board/belly.py)."""
+    try:
+        import yaml
+        return str((yaml.safe_load(PARAMS.read_text()) or {}).get("mount", "front"))
+    except Exception:
+        return "front"
+
+
+MOUNT = _mount()
+
+
 def _upright(frame: np.ndarray) -> np.ndarray:
     return frame if ROTATE is None else cv2.rotate(frame, ROTATE)
 
@@ -161,6 +174,20 @@ def latest_jpeg(max_width: int = 1024, quality: int = 85) -> bytes | None:
         frame = cv2.resize(frame, (max_width, round(h * max_width / w)), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
     return buf.tobytes() if ok else None
+
+
+def frames(n: int = 1, timeout: float = 3.0) -> list[np.ndarray]:
+    """n fresh full-size frames in a row, from the stream: opened if it isn't (the first frame
+    then waits for the exposure to settle), kept open while frames keep being asked for (the
+    stamping steers by it). [] if the camera can't be had (unplugged, or another program has it)."""
+    s = _live_stream(start=True)
+    out: list[np.ndarray] = []
+    while s is not None and len(out) < n:
+        f = s.next_frame(timeout)
+        if f is None:
+            break
+        out.append(f)
+    return out
 
 
 def grab(settle_s: float = SETTLE_S) -> np.ndarray | None:

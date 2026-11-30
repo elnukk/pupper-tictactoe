@@ -1,0 +1,11 @@
+# stamp_press: push_up's policy and motion with a clip table (make.py builds policy.json), so
+# Pupper goes down to the bottom of a push-up and STAYS there until told to rise. It's the
+# stamping crouch (board/stamp.yaml crouch_trick): lab/board_game.py holds it crouch_hold_s.
+description: Pupper's stamping crouch for tic-tac-toe. Only the stamping plays it.
+type: policy
+policy: policy.json
+start_pose: standing
+end_pose: crouched
+hidden: true             # not offered to Gemini as a trick
+exit_clip: rise          # walking again rises through this first
+max_body_angle_deg: 60   # the push-up tilts up to 14 degrees

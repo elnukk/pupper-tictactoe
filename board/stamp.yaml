@@ -8,19 +8,52 @@ enabled: true
 # Measure on the robot, standing: from the camera lens, straight back along Pupper's
 # centreline (seen from above) to the middle of the stamp's face. Then how far the stamp
 # sits to Pupper's left of the centreline (right: negative; ideally 0).
-stamp_behind_camera_cm: 12.5  # where it TOUCHES: mounted 5 cm behind, but the crouch shifts the body back (stamps landed ~7.5 cm short)
+stamp_behind_camera_cm: 7.5   # the 17 mm stamp: "about 4 fingers" behind the lens (measure it with a ruler: 1 cm off here is 1 cm off on the board)
+# The crouch moves the stamp back towards Pupper's tail: the push-up shifts the body back ~4.5 cm
+# over the hind legs (it's in the recorded motion), and the feet slip some more. Pupper aims the
+# stamp this much past the cell, so it lands on it. Measured 2026-11-29, crouching in place (no
+# walking) three times: 5 cm back every time. Stamps that miss forward or back after this are the walk.
+crouch_shift_cm: 8
 stamp_left_of_camera_cm: 0.0  # the stamp sits straight behind the lens
 
-# The trick that presses the stamp down. It must start and end standing.
-crouch_trick: push_up
+# The trick that presses the stamp down. It must start and end standing. stamp_press is push_up
+# stopped at its lowest point and held there for crouch_hold_s, then back up (tricks/stamp_press).
+# push_up instead: down and straight back up (the stamp touches for about a second).
+crouch_trick: stamp_press
+crouch_hold_s: 2.0          # seconds held down, on top of the ~1 s the push-up itself rests at the bottom
 
-# Aiming. With the A3 board a cell is 7.5 cm, so the stamp's middle may be off by about
-# 2.5 cm and its X still lands inside the cell (less if the stamp is wide).
+# Aiming. With the A3 board a cell is 7.5 cm and the stamp 1.7 cm across, so the stamp's middle
+# may be off by about 2.9 cm and its X still lands wholly inside the cell.
 lateral_tolerance_cm: 1.5   # line up sideways to within this before walking in
 yaw_tolerance_deg: 4.0      # face the board squarely to within this
-blind_max_cm: 30.0          # the longest forward walk without a fresh look
+blind_max_cm: 16.0          # the longest forward walk without a fresh look (one step can go 0.5-1.7x as far as asked:
+                            # lost the board with more to go than this, Pupper walks one step and looks again)
 blind_target_cm: 22.0       # when further, walk until this much is left, then look again
-max_steps: 14               # looks before giving up
+max_steps: 20               # looks before giving up (squaring up before each move takes looks too)
+# The look just before the crouch is taken with the far markers right under Pupper's nose, at
+# the edge of its lens, where its position can be ~10 cm off (2026-11-29: it walked a good stamp
+# 9.6 cm back, off its cell). Off, it's only logged (board/trips.py --steps, stamp_test.py's
+# "Pupper thought").
+fix_before_crouch: false
+
+# Right before crouching, Pupper turns left this much, without looking (the look there, the board
+# under its nose, is the least trustworthy of the trip). It ends almost every walk turned 2-8 deg
+# right, and stamps landed better after a turn left (2026-11-29). 9 is the shortest turn that
+# reliably happens (half a second); anything less turns that much anyway. 0: no turn.
+# Off: turning in place pushes Pupper back 1-4 cm, so stamps fell short (2026-11-29).
+turn_left_before_crouch_deg: 0.0
+
+# Which camera steers. usb: the sharp USB camera, when it sees the board at the start (else the
+# fisheye). It finds Pupper's place from any markers it sees, the board's or the extension sheet's
+# (make_board.py --extension; measure where it lies with board/measure_extension.py), so it keeps
+# looking right up to the crouch: no blind last stretch. own: the fisheye, as before.
+steer_camera: belly            # belly: the USB camera under Pupper looking down at the grid (board/belly.py; calibrate
+                               # it once with board/belly.py --calibrate); usb: the USB camera on Pupper's head
+usb_ahead_of_fisheye_cm: 0.0    # its lens is right below the fisheye's
+usb_yaw_deg: 0.0                # how far it looks left of Pupper's walking direction
+forward_tolerance_cm: 1.5       # with the USB camera: crouch once the stamp is this close to the cell's middle,
+                                # forward/back (and lateral_tolerance_cm sideways)
+max_fine_moves: 10              # ... making at most this many small moves to get there, after walking in
 
 # Closed-loop steering: Pupper walks in chunks, looks after each, and steers (turning and
 # drifting sideways while it walks forward) to correct what the look shows.

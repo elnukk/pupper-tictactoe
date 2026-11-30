@@ -22,7 +22,8 @@ Stamping, step by step (stamp_cell below): look, turn to face the board
 squarely, step sideways until the stamp is in line with the cell, walk closer
 while the board is still in view, then walk the last stretch blind (the board is
 under Pupper by then) using the measured walk (board/walk_calibration.yaml),
-crouch with the push_up trick, back off the same distance and look again.
+crouch (board/stamp.yaml crouch_trick: stamp_press, push_up held at its lowest point for
+crouch_hold_s), back off the same distance and look again.
 "stop" cancels it like any move.
 
 Cells are numbered 1 to 9 from Pupper's side: row 1 is the far row, and each
@@ -37,6 +38,7 @@ import json
 import math
 import logging
 import os
+import queue
 import sys
 import time
 from pathlib import Path
@@ -62,7 +64,13 @@ CANT_SEE = ("Ask the person to lay the board flat with its near edge 15-20 cm in
             " face (Pupper standing), the \"Pupper's side\" edge towards Pupper.")
 CANT_SEE_USB = ("Ask the person to check the board is flat, lit, and fully in view of the board camera"
                 " (all four corner markers visible, nothing covering them).")
-SETTLE_S = 0.8  # after a move, stand still this long before looking (the body stops swaying)
+SETTLE_S = 1.5  # after a move, stand still this long before looking (as calibrate_walk.py does: the body stops swaying)
+LOOK_FRAMES = 3  # a stamping look averages Pupper's pose over this many successive camera frames
+LOOK_AGREE_CM = 2.0  # ... those further than this from the frames' median are a bad reading, dropped
+HEIGHT_TOL_CM = 3.0  # ... as are those that put the lens this far off its standing height (a misread board)
+FRAME_WAIT_S = 1.0  # wait at most this long for each next frame
+CHECK_FIX_CM = 3.0  # the look just before the crouch: a stamp further off than this is walked back over the cell...
+CHECK_MAX_CM = 15.0  # ... unless it's further off than this (more likely a bad pose than a bad walk): then crouch as planned
 MIN_BURST_S = 0.3  # the walking policy doesn't take a step for a shorter burst (0.14 s moved nothing)
 STUCK_FRACTION = 0.3  # a move that covers less than this of what it asked for didn't happen
 STEP_BACK_CM = 8.0  # lost the board after a sideways step or a turn: move this much and look again
@@ -85,9 +93,10 @@ def _layout():
     return Layout(scale=BOARD_SCALE)
 
 
-def _read(jpeg: bytes | None):
+def _read(jpeg: bytes | None, save_debug: bool = True):
     """Read the board from one of Pupper's own camera frames (JPEG), or, with
-    None, from a fresh USB camera frame (slow: run it off the event loop)."""
+    None, from a fresh USB camera frame (slow: run it off the event loop).
+    save_debug: write the debug images to DEBUG_DIR (slow-ish on the Pi)."""
     import cv2
     import numpy as np
     import usb_camera
@@ -105,6 +114,8 @@ def _read(jpeg: bytes | None):
         return None
     _last_frame[which] = frame
     reading = _readers[which].read(frame)
+    if not save_debug:
+        return reading
     try:
         DEBUG_DIR.mkdir(parents=True, exist_ok=True)
         prefix = "gemini_own_" if which == "own" and usb_board_camera() else "gemini_"  # keep the board camera's
@@ -117,8 +128,9 @@ def _read(jpeg: bytes | None):
 
 
 def usb_board_camera() -> bool:
+    """The USB camera reads the board (it looks at it): not when it's under Pupper looking down."""
     import usb_camera
-    return usb_camera.available()
+    return usb_camera.available() and usb_camera.MOUNT != "belly"
 
 
 async def observe(robot: Robot, own: bool = False):
@@ -131,20 +143,71 @@ async def observe(robot: Robot, own: bool = False):
         if not reading.found:
             return None, f"can't read the board: {reading.message}"
         return reading, ""
-    try:
-        msg = robot.latest_image.get_nowait()
-    except Exception:
+    msg = await _own_frame(robot)
+    if msg is None:
         return None, "no camera frame yet: the camera isn't running"
-    try:
-        robot.latest_image.put_nowait(msg)  # keep it for the next look (and the web app)
-    except Exception:
-        pass
     reading = await asyncio.to_thread(_read, bytes(msg.data))
     if reading is None:
         return None, "the camera frame could not be decoded"
     if not reading.found:
         return None, f"can't read the board: {reading.message}"
     return reading, ""
+
+
+async def _own_frame(robot: Robot, newer_than=None, wait_s: float = 0.0):
+    """The latest frame from Pupper's own camera (left in place for the next look and the
+    web app); with newer_than (a frame message), a newer one, waiting up to wait_s. None if none."""
+    end = robot.now() + wait_s
+    while True:
+        try:
+            msg = robot.latest_image.get_nowait()
+        except queue.Empty:
+            msg = None
+        if msg is not None:
+            try:
+                robot.latest_image.put_nowait(msg)
+            except queue.Full:
+                pass  # a newer frame came in meanwhile: it stays
+            if msg is not newer_than:  # (each frame arrives as a new message)
+                return msg
+        if robot.now() >= end:
+            return None
+        await robot.sleep(0.02)
+
+
+async def look_pose(robot: Robot, cal: sp.WalkCalibration, n: int = LOOK_FRAMES):
+    """Pupper's pose on the board from n successive frames of its own camera, averaged:
+    (reading, pose, spread_cm, why). reading is the last frame's that had a pose; spread_cm
+    is how far the single frames' lens positions stray from the average. pose None: why."""
+    poses, best, why, last = [], None, "", None
+    for i in range(n):
+        msg = await _own_frame(robot, last, FRAME_WAIT_S if last is not None else 0.0)
+        if msg is None:
+            why = why or "no camera frame (the camera isn't running)"
+            break
+        last = msg
+        reading = await asyncio.to_thread(_read, bytes(msg.data), i == n - 1)
+        if reading is None:
+            why = "the camera frame could not be decoded"
+        elif not reading.found or reading.board_R is None:
+            why = f"can't read the board: {reading.message}" if not reading.found else "no pose"
+        else:
+            poses.append(sp.pose_from_board(reading.board_R, reading.board_t, cal.camera_yaw_deg))
+            best = reading
+    if not poses:
+        return None, None, 0.0, why or "no pose"
+    read = len(poses)
+    height = cal.notes.get("lens_height_cm")  # Pupper's lens, standing (calibrate_walk.py measured it)
+    if height:
+        poses = [p for p in poses if abs(p.height_cm - float(height)) <= HEIGHT_TOL_CM]
+    if poses:
+        mid = np.median([p.xy for p in poses], axis=0)
+        poses = [p for p in poses if float(np.linalg.norm(p.xy - mid)) <= LOOK_AGREE_CM]
+    if not poses or (len(poses) < 2 and read > 1):  # one frame alone is trusted only if it's all that read the board
+        return None, None, 0.0, f"a bad reading: the {read} frames that saw the board disagree"
+    pose = sp.mean_pose(poses)
+    spread = max(float(np.linalg.norm(p.xy - pose.xy)) for p in poses)
+    return best, pose, spread, ""
 
 
 async def read_board(robot: Robot) -> tuple[str | None, str]:
@@ -199,18 +262,30 @@ def referee(board: str) -> str:
 
 
 # ============================================================ stamping
-# The longest timed move board/calibrate_walk.py measures, per axis: a longer walk is
-# split into steps no longer than this, so each stays where the calibration is true
-# (a long burst goes less far than the short ones extrapolate to).
-LONGEST_CALIBRATED_S = {"forward": 0.55, "sideways": 1.0, "turn": 0.5}
+# The longest timed move board/calibrate_walk.py measures, per axis (its DURATIONS: keep them
+# the same): a longer walk is split into steps no longer than this, so each stays where the
+# calibration is true (a long burst goes less far than the short ones extrapolate to).
+LONGEST_CALIBRATED_S = {"forward": 0.55, "sideways": 0.7, "turn": 1.0}
+# The shortest timed move that really moves, per axis. A forward burst under 0.3 s takes no
+# step (0.14 s moved nothing). Turns: the calibration measured nothing under 0.5 s, and 0.3 s
+# turn bursts of 5 deg each moved 0-6 deg in all (the stamping trips of 2026-11-28/29).
+SHORTEST_BURST_S = {"forward": MIN_BURST_S, "sideways": MIN_BURST_S, "turn": 0.5}
+
+
+def _axis(cal: sp.WalkCalibration, axis: str, amount: float) -> sp.Axis:
+    """The calibration for walking `amount` along `axis` (walking back has its own, when measured)."""
+    return cal.backward if axis == "forward" and amount < 0 and cal.backward else getattr(cal, axis)
 
 
 async def drive(robot: Robot, axis: str, amount: float, cal: sp.WalkCalibration) -> Result | None:
-    """Walk `amount` (cm forward or left, or degrees left) the calibrated way, in
-    steps no longer than the calibration measured. None when it went; a Result if it fell."""
-    a = cal.backward if axis == "forward" and amount < 0 and cal.backward else getattr(cal, axis)
+    """Walk `amount` (cm forward or left, or degrees left) the calibrated way, in steps no
+    longer than the calibration measured, and none shorter than the shortest burst that
+    really moves. None when it went; a Result if it fell."""
+    a = _axis(cal, axis, amount)
     step_max = a.rate * LONGEST_CALIBRATED_S[axis] + a.offset  # what the longest measured move covers
     steps = max(1, math.ceil(abs(amount) / step_max)) if step_max > 1.0 else 1
+    while steps > 1 and a.seconds_for(amount / steps) < SHORTEST_BURST_S[axis]:
+        steps -= 1  # fewer, longer steps: a too-short burst barely moves
     for _ in range(steps):
         fell = await _drive_once(robot, axis, amount / steps, a)
         if fell:
@@ -220,7 +295,7 @@ async def drive(robot: Robot, axis: str, amount: float, cal: sp.WalkCalibration)
 
 async def _drive_once(robot: Robot, axis: str, amount: float, a: sp.Axis) -> Result | None:
     """One timed move, then stand still and let the body settle."""
-    seconds = max(a.seconds_for(amount), MIN_BURST_S) if abs(amount) > 0.05 else 0.0
+    seconds = max(a.seconds_for(amount), SHORTEST_BURST_S[axis]) if abs(amount) > 0.05 else 0.0
     if seconds > 0:
         v = a.speed if amount > 0 else -a.speed
         vx, vy, wz = (v, 0.0, 0.0) if axis == "forward" else (0.0, v, 0.0) if axis == "sideways" else (0.0, 0.0, v)
@@ -236,12 +311,33 @@ async def _drive_once(robot: Robot, axis: str, amount: float, a: sp.Axis) -> Res
     return Result(False, FELL_MESSAGE) if robot.fallen else None
 
 
-async def crouch(robot: Robot, cfg: sp.StampConfig) -> Result:
-    """Press the stamp down: the crouch trick, which ends standing in locomotion."""
+async def crouch(robot: Robot, cfg: sp.StampConfig, hold_trip: "Trip | None" = None, while_down=None) -> Result:
+    """Press the stamp down with the crouch trick, and end standing in locomotion. A trick
+    that stays down (stamp_press, an interactive trick) is held for crouch_hold_s, or with
+    hold_trip until stamp_test_continue() (the person measures where it touches), then
+    walking again rises through its exit clip; a playback trick (push_up) just plays.
+    while_down: an async function run once the stamp is down (a look at where it touches)."""
     trick = robot.tricks.get(cfg.crouch_trick)
     if trick is None:
         return Result(False, f"the crouch trick {cfg.crouch_trick} isn't installed")
-    return await play_policy_trick(robot, trick)
+    res = await play_policy_trick(robot, trick)
+    if not res.ok or not trick.interactive:
+        return res
+    if while_down is not None:
+        await while_down()
+    if hold_trip is not None:
+        await _hold_over_cell(hold_trip, "crouched", HOLD_CROUCHED_MAX_S)
+    end = robot.now() + (0.0 if hold_trip is not None else cfg.crouch_hold_s)
+    while robot.now() < end:
+        if robot.fallen:
+            return Result(False, FELL_MESSAGE)
+        await robot.sleep(0.1)
+    if robot.fallen:
+        return Result(False, FELL_MESSAGE)
+    res = await robot.switch_to(LOCOMOTION_CONTROLLER)  # (rises through the trick's exit clip first)
+    if not res.ok:
+        return Result(False, f"held the crouch, but couldn't get back to walking: {res.message}")
+    return Result(True, f"pressed for {cfg.crouch_hold_s:.1f} s, standing again")
 
 
 # ------------------------------------------------------------ the trip log
@@ -263,8 +359,10 @@ class Trip:
         self.n = 0
         self.rec = {"id": self.id, "cell": cell + 1, "target_cm": [_r(target[0]), _r(target[1])],
                     "stamp_behind_cm": cfg.stamp_behind_camera_cm, "stamp_left_cm": cfg.stamp_left_of_camera_cm,
+                    "crouch_shift_cm": cfg.crouch_shift_cm, "crouch_trick": cfg.crouch_trick,
                     "camera_yaw_deg": cal.camera_yaw_deg, "steer_gain": cfg.steer_gain, "chunk_cm": cfg.chunk_cm,
-                    "final_cm": cfg.final_cm, "steps": [], "ok": None, "result": None, "landing": None}
+                    "final_cm": cfg.final_cm, "steered_by": "own", "steps": [], "ok": None, "result": None,
+                    "landing": None}
 
     def image(self, name: str, img) -> None:
         if img is None:
@@ -272,6 +370,8 @@ class Trip:
         try:
             import cv2
             self.dir.mkdir(parents=True, exist_ok=True)
+            if img.shape[1] > 1400:  # (a full-size USB frame: half size is plenty to look at)
+                img = cv2.resize(img, (img.shape[1] // 2, img.shape[0] // 2), interpolation=cv2.INTER_AREA)
             cv2.imwrite(str(self.dir / f"{self.n:02d}_{name}.jpg"), img)
             self.n += 1
         except Exception:
@@ -295,13 +395,9 @@ class Trip:
 
 # ------------------------------------------------------------ steering
 MIN_CHUNK_CM = 6.0  # a chunk shorter than this is folded into the final stretch (a burst under 0.3 s doesn't step)
+MAX_BLIND_STEPS = 2  # lost the board with more than blind_max_cm to go: walk at most this many chunks on, looking after each
 MAX_STEER_WZ = 25.0  # deg/s: the most turning mixed into a forward walk
 MAX_STEER_VY = 0.12  # m/s: the most sideways drift mixed into a forward walk
-
-
-def _turn_shift(forward_cm: float, turn_deg: float) -> float:
-    """How far left a forward walk ends up when it turns turn_deg (left +) evenly on the way."""
-    return forward_cm * math.sin(math.radians(turn_deg) / 2)
 
 
 def _errors(pose: sp.Pose, target, cfg: sp.StampConfig) -> tuple[float, float, float]:
@@ -339,19 +435,47 @@ async def drive_steered(robot: Robot, forward_cm: float, left_cm: float, turn_de
     return None
 
 
-def smallest_step(a: sp.Axis) -> float:
+def _turn_shift(forward_cm: float, turn_deg: float) -> float:
+    """How far left a forward walk ends up when it turns turn_deg (left +) evenly on the way."""
+    return forward_cm * math.sin(math.radians(turn_deg) / 2)
+
+
+def smallest_step(a: sp.Axis, axis: str = "forward") -> float:
     """What the shortest burst the walking policy takes a step for covers."""
-    return max(0.0, a.rate * MIN_BURST_S + a.offset)
+    return max(0.0, a.rate * SHORTEST_BURST_S[axis] + a.offset)
+
+
+def worth_moving(cal: sp.WalkCalibration, axis: str, amount: float, tol: float) -> bool:
+    """Whether moving `amount` along `axis` brings Pupper closer: it's more than tol, and more
+    than half the shortest move on that axis. (Asked for less, Pupper still walks the shortest
+    move: a 3 cm forward fix would walk ~7 cm and end up 4 cm past.)"""
+    return abs(amount) > max(tol, smallest_step(_axis(cal, axis, amount), axis) / 2)
 
 
 # ------------------------------------------------------------ the stamping job
-async def stamp_cell(robot: Robot, cell: int, cfg: sp.StampConfig, cal: sp.WalkCalibration) -> Result:
+async def stamp_cell(robot: Robot, cell: int, cfg: sp.StampConfig, cal: sp.WalkCalibration,
+                     hold: bool = False) -> Result:
     """The stamping job: walk the stamp over `cell` (0-8), crouch, back off, check where it
-    landed. Every trip goes into the trip log (~/board_look/trips.jsonl)."""
+    landed. Every trip goes into the trip log (~/board_look/trips.jsonl). hold: stand still
+    over the cell before crouching until stamp_test_continue() (for measuring by eye)."""
     target = _layout().cell_center(cell // 3, cell % 3)
     trip = Trip(cell, target, cfg, cal)
+    stamping["trip"] = trip.id
     try:
-        res = await _stamp_trip(robot, cell, target, cfg, cal, trip)
+        res = None
+        if cfg.steer_camera == "belly":
+            bcal = belly_calibration() if belly_camera() else None
+            if bcal is not None:
+                res = await _stamp_trip_belly(robot, cell, target, cfg, cal, trip, hold, bcal)
+            if res is None:
+                trip.rec["steered_by"] = ("own (the belly camera isn't calibrated: board/belly.py --calibrate)"
+                                          if belly_camera() else "own (no belly camera)")
+        elif cfg.steer_camera == "usb" and usb_board_camera():
+            res = await _stamp_trip_usb(robot, cell, target, cfg, cal, trip, hold)  # None: it can't see the board
+            if res is None:
+                trip.rec["steered_by"] = "own (the USB camera couldn't see the board at the start)"
+        if res is None:
+            res = await _stamp_trip(robot, cell, target, cfg, cal, trip, hold)
     except asyncio.CancelledError:
         trip.rec.update(ok=False, result="cancelled (stop)")
         trip.save()
@@ -362,9 +486,7 @@ async def stamp_cell(robot: Robot, cell: int, cfg: sp.StampConfig, cal: sp.WalkC
 
 
 async def _stamp_trip(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal: sp.WalkCalibration,
-                      trip: Trip) -> Result:
-    from landing import find_landing
-
+                      trip: Trip, hold: bool = False) -> Result:
     res = await robot.switch_to(LOCOMOTION_CONTROLLER)  # standing, ready to walk
     if not res.ok:
         return res
@@ -376,17 +498,32 @@ async def _stamp_trip(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal:
     walked = 0.0  # forward cm walked on this trip, to walk back afterwards
     pose, asked, last, stuck = None, None, None, 0  # last pose, last move asked for, what it was, moves that didn't
     lost_steps = 0  # times it stepped to find the board again
+    blind_steps = 0  # steps walked on without a look, the board in the camera's blind spot
     gap = None  # the board's near edge from the lens (cm): at the last look, then as the last move should leave it
     rest = None  # (forward, left, turn) still to do, as the last look and move leave it: for the blind finish
 
     for _ in range(cfg.max_steps):
-        reading, why = await observe(robot, own=True)
+        reading, now, spread, why = await look_pose(robot, cal)
         frame = _last_frame.get("own")
         trip.image("look", reading.debug.get("raw") if reading is not None else frame)
-        if reading is None or reading.board_R is None:
-            trip.step(kind="look", lost=why or "no pose")
+        if now is None:
+            trip.step(kind="look", lost=why)
             if rest is not None and last == "chunk" and gap is not None and gap < CLOSE_GAP_CM:
-                break  # over the board, which went out of view under Pupper: finish blind from the last look
+                if rest[0] <= cfg.blind_max_cm or blind_steps >= MAX_BLIND_STEPS:
+                    break  # over the board, which went out of view under Pupper: finish blind from the last look
+                # Still too far to finish blind: the board is in the camera's blind spot (its near markers
+                # under Pupper's nose, its far ones still too small to see). Walk on straight, look again.
+                blind_steps += 1
+                d = min(cfg.chunk_cm, rest[0] - cfg.final_cm)
+                trip.step(kind="blind", forward=d)
+                fell = await drive(robot, "forward", d, cal)
+                if fell:
+                    return fell
+                walked += d
+                gap -= d
+                rest = (rest[0] - d, rest[1], rest[2])
+                asked = None  # (the next look is two moves from the last one: don't judge either)
+                continue
             if lost_steps < 2:  # (a sideways step or a turn took it out of view): step and look again
                 lost_steps += 1
                 # Close in, the board is under its face: step back. Far off, it's too small: step in.
@@ -400,13 +537,14 @@ async def _stamp_trip(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal:
                     gap -= step
                 pose, asked, last, rest = None, None, None, None  # a fresh start from wherever it is now
                 continue
-            return await _back_off(robot, walked, cal, f"lost sight of the board ({why or 'no pose'})")
+            return await _back_off(robot, walked, cal, f"lost sight of the board ({why})")
 
-        before, pose = pose, sp.pose_from_board(reading.board_R, reading.board_t, cal.camera_yaw_deg)
+        before, pose = pose, now
         gap = pose.y - board_h
         f, l, th = _errors(pose, target, cfg)
         entry = dict(kind="look", x=pose.x, y=pose.y, heading_deg=sp.turn_between(sp.FACING, pose.heading),
-                     gap=gap, height=pose.height_cm, markers=len(reading.markers), forward=f, left=l, turn=th)
+                     gap=gap, height=pose.height_cm, markers=len(reading.markers), marker_ids=list(reading.markers),
+                     spread=spread, forward=f, left=l, turn=th)
         if before is not None and asked is not None:  # did the last move do what it was asked?
             fwd, lft, turned = sp.moved(before, pose)
             entry.update(asked=asked, moved={"forward": _r(fwd), "left": _r(lft), "turn": _r(turned)})
@@ -421,7 +559,7 @@ async def _stamp_trip(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal:
                               f" forward, {lft:+.1f} cm left and turned {turned:+.1f} deg. Something is wrong"
                               " (slipping, the stamp catching, or the legs sagging): check Pupper before stamping"
                               " again")
-            if abs(got) < STUCK_FRACTION * abs(amount):
+            if abs(got) < STUCK_FRACTION * abs(amount) and axis != "turn":  # (a weak turn: the next look turns again)
                 stuck += 1
                 if stuck >= 2:
                     trip.step(**entry)
@@ -470,7 +608,30 @@ async def _stamp_trip(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal:
     walked += fr
     if fell:
         return fell
-    res = await crouch(robot, cfg)
+    if cfg.turn_left_before_crouch_deg > 0:  # (no look: the one here, the board under Pupper's nose, is the worst)
+        trip.step(kind="turn_left", turn=cfg.turn_left_before_crouch_deg)
+        fell = await drive(robot, "turn", cfg.turn_left_before_crouch_deg, cal)
+        if fell:
+            return fell
+    fell, fixed = await _check_before_crouch(robot, target, cfg, cal, trip)
+    walked += fixed
+    if fell:
+        return fell
+    return await _press_and_check(robot, cell, target, cfg, cal, trip, hold, walked, before_top)
+
+
+async def _press_and_check(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal: sp.WalkCalibration,
+                           trip: Trip, hold: bool, walked: float, before_top, while_down=None) -> Result:
+    """Lined up: crouch, back off what the trip walked, and find where the X landed."""
+    from landing import find_landing
+
+    # Holding for a measurement: down on the paper with a crouch that stays down (the stamp
+    # stands crouch_shift_cm past the cell until it crouches), else standing over the cell.
+    trick = robot.tricks.get(cfg.crouch_trick)
+    holds_down = trick is not None and trick.interactive
+    if hold and not holds_down:
+        await _hold_over_cell(trip, "standing", HOLD_MAX_S)
+    res = await crouch(robot, cfg, trip if hold and holds_down else None, while_down)
     stamping["crouched"] = True
     if not res.ok:
         return res
@@ -494,6 +655,69 @@ async def _stamp_trip(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal:
     return Result(False, f"crouched over {ttt.cell_name(cell)}, but it shows {mark!r}, not an X{where}")
 
 
+async def _check_before_crouch(robot: Robot, target, cfg: sp.StampConfig, cal: sp.WalkCalibration,
+                               trip: Trip) -> tuple[Result | None, float]:
+    """Look once more after the blind walk, just before crouching: the board is mostly under
+    Pupper by now, so the pose is rough, but it catches a big miss. A stamp more than
+    CHECK_FIX_CM off (and less than CHECK_MAX_CM: further is more likely a bad pose) is walked
+    back over the cell, forward first, then sideways, each only if the shortest step there
+    gets it closer (worth_moving). (fell, forward cm walked)."""
+    reading, pose, spread, why = await look_pose(robot, cal)
+    trip.image("check", reading.debug.get("raw") if reading is not None else _last_frame.get("own"))
+    if pose is None:
+        trip.step(kind="check", lost=why)
+        return None, 0.0
+    f, l, th = _errors(pose, target, cfg)
+    off = math.hypot(f, l)
+    entry = dict(kind="check", x=pose.x, y=pose.y, markers=len(reading.markers), marker_ids=list(reading.markers),
+                 spread=spread, forward=f, left=l, turn=th)
+    if not cfg.fix_before_crouch:
+        trip.step(**entry, action="none: fixing before the crouch is off (stamp.yaml)")
+        return None, 0.0
+    if not CHECK_FIX_CM < off <= CHECK_MAX_CM:
+        trip.step(**entry, action="none" if off <= CHECK_FIX_CM else "ignored: implausible")
+        return None, 0.0
+    fix_f = worth_moving(cal, "forward", f, CHECK_FIX_CM / 2)
+    fix_l = worth_moving(cal, "sideways", l, CHECK_FIX_CM / 2)
+    if not (fix_f or fix_l):
+        trip.step(**entry, action="none: smaller than Pupper's shortest step")
+        return None, 0.0
+    trip.step(**entry, action="fix" + (" forward" if fix_f else "") + (" sideways" if fix_l else ""))
+    log.info("stamp: the check before crouching has it %.1f cm off (fwd %+.1f, left %+.1f): fixing", off, f, l)
+    walked = 0.0
+    if fix_f:
+        fell = await drive(robot, "forward", f, cal)
+        if fell:
+            return fell, walked
+        walked += f
+    if fix_l:
+        fell = await drive(robot, "sideways", l, cal)
+        if fell:
+            return fell, walked
+    return None, walked
+
+
+HOLD_MAX_S = 300.0  # holding standing over the cell for a measurement: crouch anyway after this long
+HOLD_CROUCHED_MAX_S = 60.0  # ... or crouched, the stamp on the paper (the legs work hard down there)
+_go_on: asyncio.Event | None = None  # set by stamp_test_continue(): the hold is over
+
+
+async def _hold_over_cell(trip: Trip, how: str, max_s: float) -> None:
+    """Hold still ("standing" over the cell, or "crouched" with the stamp on the paper) until the
+    person has measured where the stamp is (stamp_test.py), or max_s."""
+    global _go_on
+    _go_on = asyncio.Event()
+    stamping["holding"] = how
+    trip.rec["held"] = how
+    try:
+        await asyncio.wait_for(_go_on.wait(), max_s)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        stamping["holding"] = False
+        _go_on = None
+
+
 async def _back_off(robot: Robot, walked: float, cal: sp.WalkCalibration, why: str) -> Result:
     """Walk back what this trip walked forward, so Pupper can see the board again."""
     fell = await drive(robot, "forward", -walked, cal) if abs(walked) > 0.5 else None
@@ -502,21 +726,571 @@ async def _back_off(robot: Robot, walked: float, cal: sp.WalkCalibration, why: s
     return Result(not why, why or "backed off")
 
 
-async def start_stamping(robot: Robot, cell: int) -> Result:
+# ------------------------------------------------------------ steering by the USB camera
+# The USB camera is sharp (5x the fisheye's pixels per degree) and, with the extension sheet
+# laid beyond the board, keeps markers in view right up to the crouch: Pupper looks after every
+# move, and lines the stamp up to within forward_tolerance_cm / lateral_tolerance_cm.
+USB_MAX_FIT_PX = 10.0  # a USB look whose markers fit together worse than this (full-size frame) isn't trusted
+CELL_OK_CM = 3.0  # out of small moves: still crouch if the stamp is this close (a 17 mm X still lands inside a 7.5 cm cell)
+MAX_RETREATS = 2  # backing off to come back in one whole step (a move shorter than the shortest step)
+_usb_reader = None
+
+
+def _usb_locate(frames: list) -> list:
+    global _usb_reader
+    import usb_camera
+    from board_vision import BoardReader
+    if _usb_reader is None:
+        _usb_reader = BoardReader(_layout(), usb_camera.PARAMS)
+    return [_usb_reader.locate(f) for f in frames]
+
+
+def usb_pose(loc, cfg: sp.StampConfig) -> sp.Pose:
+    """Pupper's pose from where the USB camera is: the point under the fisheye's lens (the stamp
+    is measured from it), Pupper's heading, and the USB lens's height."""
+    p = sp.pose_from_board(loc.R, loc.t, cfg.usb_yaw_deg)
+    xy = p.xy - p.heading * cfg.usb_ahead_of_fisheye_cm
+    return sp.Pose(float(xy[0]), float(xy[1]), p.heading, p.height_cm)
+
+
+async def look_usb(robot: Robot, cfg: sp.StampConfig, n: int = LOOK_FRAMES):
+    """Pupper's pose from n successive USB camera frames, each located by whichever markers it
+    sees (the board's, the extension sheet's); the frames that agree, averaged.
+    (location, pose, spread_cm, why): pose None if it can't tell, and why."""
+    import usb_camera
+
+    def grab_and_locate():
+        with _usb_lock:
+            frames = usb_camera.frames(n)
+        return frames, _usb_locate(frames)
+
+    frames, locs = await asyncio.to_thread(grab_and_locate)
+    if not frames:
+        return None, None, 0.0, "no frame from the USB camera"
+    _last_frame["usb"] = frames[-1]
+    scale = 2048 / frames[-1].shape[1]  # (the fit limit is for a full-size frame)
+    found = [loc for loc in locs if loc is not None]
+    good = [loc for loc in found if loc.rms_px * scale <= USB_MAX_FIT_PX]
+    if not good:
+        if found:
+            return None, None, 0.0, (f"its markers don't fit together ({found[0].rms_px * scale:.0f} px off): a sheet"
+                                     " not flat, or the extension not where it was measured")
+        return None, None, 0.0, "the USB camera sees fewer than two markers"
+    poses = [(loc, usb_pose(loc, cfg)) for loc in good]
+    mid = np.median([p.xy for _, p in poses], axis=0)
+    keep = [(loc, p) for loc, p in poses if float(np.linalg.norm(p.xy - mid)) <= LOOK_AGREE_CM]
+    if not keep or (len(keep) < 2 and len(poses) > 1):
+        return None, None, 0.0, "a bad reading: the USB frames disagree"
+    pose = sp.mean_pose([p for _, p in keep])
+    spread = max(float(np.linalg.norm(p.xy - pose.xy)) for _, p in keep)
+    return keep[-1][0], pose, spread, ""
+
+
+BELLY_MAX_FIT_PX = 12.0  # 4 crossings that fit a flat board worse than this (2 mm at ~60 px/cm) aren't the grid
+_belly_last: dict = {}  # the last belly look that saw the grid: its frame and BellyPose (to find the new X after)
+
+
+def belly_calibration():
+    """The belly camera's calibration (board/belly.py --calibrate), or None."""
+    import belly
+    return belly.Calibration.load()
+
+
+def belly_camera() -> bool:
+    import usb_camera
+    return usb_camera.available() and usb_camera.MOUNT == "belly"
+
+
+def belly_pose(bp, bcal, cfg: sp.StampConfig) -> sp.Pose:
+    """A belly look as the stamping's pose: placed so that stamp_point() is where the belly camera
+    says the stamp lands (bcal: from where it stands, ahead and left along its heading)."""
+    h = bp.heading
+    landing = bp.xy + h * bcal.ahead_cm + sp.left_of(h) * bcal.left_cm
+    xy = landing + h * (cfg.stamp_behind_camera_cm + cfg.crouch_shift_cm) - sp.left_of(h) * cfg.stamp_left_of_camera_cm
+    return sp.Pose(float(xy[0]), float(xy[1]), h, bp.height_cm)
+
+
+async def look_belly(robot: Robot, cfg: sp.StampConfig, bcal, n: int = LOOK_FRAMES):
+    """Pupper's pose from n successive belly camera frames, each from the grid's 4 crossings
+    (board/belly.py), the ones that agree averaged. (belly pose, pose, spread_cm, why)."""
+    import belly
+    import usb_camera
+
+    def grab_and_locate():
+        import cv2
+        with _usb_lock:
+            frames = usb_camera.frames(n)
+        # Half size: still ~30 px per cm from down there, and 4x faster to read.
+        frames = [cv2.resize(f, (f.shape[1] // 2, f.shape[0] // 2), interpolation=cv2.INTER_AREA)
+                  if f.shape[1] > 1400 else f for f in frames]
+        return frames, [belly.locate(f, _layout()) for f in frames]
+
+    frames, found = await asyncio.to_thread(grab_and_locate)
+    if not frames:
+        return None, None, 0.0, "no frame from the belly camera"
+    _last_frame["usb"] = frames[-1]
+    good = [(f, bp) for f, bp in zip(frames, found) if bp is not None and bp.fit_px <= BELLY_MAX_FIT_PX]
+    if not good:
+        return None, None, 0.0, "the belly camera doesn't see the grid"
+    poses = [(f, bp, belly_pose(bp, bcal, cfg)) for f, bp in good]
+    mid = np.median([p.xy for _, _, p in poses], axis=0)
+    keep = [x for x in poses if float(np.linalg.norm(x[2].xy - mid)) <= LOOK_AGREE_CM]
+    if not keep or (len(keep) < 2 and len(poses) > 1):
+        return None, None, 0.0, "a bad reading: the belly frames disagree"
+    pose = sp.mean_pose([p for _, _, p in keep])
+    spread = max(float(np.linalg.norm(p.xy - pose.xy)) for _, _, p in keep)
+    _belly_last.update(frame=keep[-1][0], pose=keep[-1][1])
+    return keep[-1][1], pose, spread, ""
+
+
+async def _press_and_check_belly(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal: sp.WalkCalibration,
+                                 trip: Trip, hold: bool, walked: float, bcal) -> Result:
+    """Lined up by the belly camera: crouch, then (before backing off, still over the cell) find
+    the new X from the same camera, then back off."""
+    import belly
+    from landing import Landing
+
+    before_frame, before_bp = _belly_last.get("frame"), _belly_last.get("pose")
+    trick = robot.tricks.get(cfg.crouch_trick)
+    holds_down = trick is not None and trick.interactive
+    if hold and not holds_down:
+        await _hold_over_cell(trip, "standing", HOLD_MAX_S)
+
+    async def while_down():  # how far the crouch takes the camera back (it may not see the grid from down there)
+        bp, _, _, why = await look_belly(robot, cfg, bcal)
+        if bp is None or before_bp is None:
+            trip.step(kind="touch", camera="belly", lost=why or "no standing look")
+            return
+        ahead, left = belly.landing_offset(before_bp, bp.xy)
+        trip.step(kind="crouched", camera="belly", back_cm=-ahead, left_cm=left, height=bp.height_cm)
+
+    res = await crouch(robot, cfg, trip if hold and holds_down else None, while_down)
+    stamping["crouched"] = True
+    if not res.ok:
+        return res
+    after_bp, _, _, why = await look_belly(robot, cfg, bcal)  # standing again, over the cell
+    hit = None
+    if after_bp is not None and before_bp is not None:
+        layout = _layout()
+        before_top = belly.topdown(before_frame, before_bp, layout)
+        after_top = belly.topdown(_belly_last["frame"], after_bp, layout)
+        trip.image("before_top", before_top)
+        trip.image("after_top", after_top)
+        found = belly.find_new_x(before_top, after_top, target, radius_cm=layout.cell)
+        if found is not None:
+            hx, hy, ink_cm2 = found
+            hit = Landing(hx, hy, short_cm=hy - target[1], right_cm=hx - target[0], ink_cm2=ink_cm2)
+    if hit is not None:
+        # Not trusted yet (2026-11-29: the picture after the stamp comes out brighter, and old ink then
+        # looks new): kept apart as landing_auto, so the summaries go by what the person measures.
+        trip.rec["landing_auto"] = {"x": _r(hit.x), "y": _r(hit.y), "short_cm": _r(hit.short_cm),
+                                    "right_cm": _r(hit.right_cm), "ink_cm2": _r(hit.ink_cm2)}
+        log.info("stamp %s: the belly camera's guess (not trusted yet): %s", ttt.cell_name(cell), hit.describe())
+    back = await _back_off(robot, walked, cal, "")
+    if not back.ok:
+        return back
+    return Result(True, f"crouched over {ttt.cell_name(cell)}: check where the X landed by eye")
+
+
+BELLY_APPROACH_CM = 8.0  # walking straight in: this far between looks down, until the grid is under the camera
+FAR_CM, NEAR_CM = 8.0, 4.0  # further than FAR_CM to go: a whole step in, leaving about NEAR_CM for the small moves
+MAX_STEPS_IN = 8
+BELLY_MAX_APPROACH = 8  # ... at most this many steps
+
+
+async def _nudge(robot: Robot, move) -> Result | None:
+    """One small measured move (belly.Move): its speed for its seconds, then stand still. None
+    when done; a Result if Pupper fell."""
+    vx, vy = (move.speed, 0.0) if move.axis == "forward" else (0.0, move.speed)
+    end = robot.now() + move.seconds
+    while robot.now() < end - 1e-6:
+        if robot.fallen:
+            robot.send_speed(0, 0, 0)
+            return Result(False, FELL_MESSAGE)
+        robot.send_speed(vx, vy, 0.0)
+        await robot.sleep(1.0 / LLM_CMD_RATE)
+    robot.send_speed(0, 0, 0)
+    await robot.sleep(SETTLE_S)
+    return Result(False, FELL_MESSAGE) if robot.fallen else None
+
+
+async def _stamp_trip_belly(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal: sp.WalkCalibration,
+                            trip: Trip, hold: bool, bcal) -> Result:
+    """The stamping trip steered by the belly camera alone. Pupper starts square in front of the
+    board, so it walks straight in, looking down after each step, until the grid is under it;
+    then lines the stamp up with its measured small moves, one at a time, each checked from
+    straight above (no fisheye)."""
+    res = await robot.switch_to(LOCOMOTION_CONTROLLER)  # standing, ready to walk
+    if not res.ok:
+        return res
+    trip.rec["steered_by"] = "belly"
+    _belly_last.clear()
+    walked = 0.0  # forward cm walked, to walk back afterwards
+    bp = pose = None
+    for i in range(BELLY_MAX_APPROACH + 1):  # 1. straight in
+        bp, pose, spread, why = await look_belly(robot, cfg, bcal)
+        trip.image("look", _last_frame.get("usb"))
+        if pose is not None:
+            break
+        if i == BELLY_MAX_APPROACH:
+            return await _back_off(robot, walked, cal, f"walked {walked:.0f} cm in, and the belly camera never saw the"
+                                   f" grid ({why}): python3 board/belly.py shows what it sees")
+        trip.step(kind="approach", forward=BELLY_APPROACH_CM, lost=why)
+        fell = await drive(robot, "forward", BELLY_APPROACH_CM, cal)
+        if fell:
+            return fell
+        walked += BELLY_APPROACH_CM
+
+    out, lined = await _belly_line_up(robot, target, cfg, cal, trip, bcal, (bp, pose, spread), ttt.cell_name(cell))
+    walked += lined
+    if isinstance(out, Result):
+        return out  # (it fell)
+    if out is not None:
+        return await _back_off(robot, walked, cal, out)
+    return await _press_and_check_belly(robot, cell, target, cfg, cal, trip, hold, walked, bcal)
+
+
+MAX_BLIND = 2  # moves made by estimate in a row (the belly camera lost the board: its feet in the way, a shadow)
+MAX_SIDE_MOVES = 6  # sideways moves in a trip. Sideways first (2026-11-29): its sideways steps also drift up to
+# 6 cm back or forward, so it gets in line with the target's column first, while it still has forward walking
+# to do, and ends on forward and back moves only, as for the middle column (cells 2 and 5, which land well)
+
+
+def _dead_reckon(pose: sp.Pose, forward: float, left: float, turn: float, cfg: sp.StampConfig) -> sp.Pose:
+    """Where a move (cm forward and left, deg turned) should have left Pupper: its landing spot
+    moved by that much, its heading turned (the pose rebuilt around it, as belly_pose does)."""
+    h = pose.heading
+    landing = sp.stamp_point(pose, cfg) + h * forward + sp.left_of(h) * left
+    h2 = sp.rotate(h, turn)
+    xy = landing + h2 * (cfg.stamp_behind_camera_cm + cfg.crouch_shift_cm) - sp.left_of(h2) * cfg.stamp_left_of_camera_cm
+    return sp.Pose(float(xy[0]), float(xy[1]), h2, pose.height_cm)
+
+
+class _NoTrip:
+    """A stand-in trip log (lining up outside a stamping trip: walking back to the start)."""
+    rec: dict = {}
+
+    def step(self, **kw) -> None:
+        pass
+
+    def image(self, name: str, img) -> None:
+        pass
+
+
+async def _belly_line_up(robot: Robot, target, cfg: sp.StampConfig, cal: sp.WalkCalibration, trip, bcal,
+                         first: tuple, what: str, tol: float | None = None) -> tuple:
+    """Line the stamp's landing spot up with target (board cm), from a first belly look (bp, pose,
+    spread), with Pupper's measured small moves (board/belly_steps.yaml, belly.py --steps): at each
+    look, the move whose measured result leaves it nearest, side effects and all (a step left also
+    drifts back; right steps go much further than left ones); what each really did replaces what
+    the table said, for the rest of the trip. Sideways first: out of line with the target's column,
+    sideways moves (nearest the column) before anything else; then whole steps in while still far
+    off, and forward and back moves only at the end. When a move takes
+    the board out of view it looks again, then carries on from where the move should have left it
+    (MAX_BLIND moves at most). Returns (None, walked): lined up (_belly_last holds the last look);
+    (Result, walked): Pupper fell; (why, walked): it couldn't."""
+    import belly
+    table = belly.load_moves()
+    if not table:
+        return "Pupper's small moves aren't measured: run python3 board/belly.py --steps", 0.0
+    bp, pose, spread = first
+    tol_f = tol if tol is not None else cfg.forward_tolerance_cm
+    tol_l = tol if tol is not None else cfg.lateral_tolerance_cm
+    walked = 0.0
+    moves, steps_in, blind = 0, 0, 0  # small moves (max_fine_moves), whole steps in, moves by estimate in a row
+    side_moves = 0  # sideways moves (MAX_SIDE_MOVES)
+    while True:
+        f, l, th = _errors(pose, target, cfg)
+        trip.step(kind="look", camera="belly", x=pose.x, y=pose.y, heading_deg=sp.turn_between(sp.FACING, pose.heading),
+                  gap=pose.y - _layout().size[1], height=pose.height_cm, markers=len(bp.markers),
+                  marker_ids=list(bp.markers), spread=spread, fit_px=bp.fit_px, forward=f, left=l, turn=th,
+                  **({"by_estimate": blind} if blind else {}))
+        if abs(f) <= tol_f and abs(l) <= tol_l:
+            trip.step(kind="lined_up", forward=f, left=l, fine_moves=moves, **({"by_estimate": True} if blind else {}))
+            return None, walked
+        before = pose
+        far = f > FAR_CM and steps_in < MAX_STEPS_IN
+        best, move = None, (0.0, 0.0, 0.0)  # (the move's expected forward, left, turn)
+        side = None  # sideways first: the sideways move that brings it nearest the target's column
+        if abs(l) > tol_l and side_moves < MAX_SIDE_MOVES:
+            side = min((m for m in table if m.axis == "left"), key=lambda m: abs(l - m.left_cm), default=None)
+            if side is not None and abs(l - side.left_cm) > abs(l) - 0.5:  # (none gets it nearer)
+                side = None
+        if abs(th) > cfg.big_turn_deg:  # (every move turns it right a little: now and then, square up)
+            if far:
+                steps_in += 1
+            else:
+                moves += 1
+            trip.step(kind="turn", turn=th)
+            fell = await drive(robot, "turn", th, cal)
+            move = (0.0, 0.0, th)
+        elif side is not None:  # in line with the column first, then straight in or out, like cells 2 and 5
+            side_moves += 1
+            if not far:
+                moves += 1
+            best = side
+            trip.step(kind="nudge", move=best.axis, speed=best.speed, seconds=best.seconds,
+                      expect_forward=best.forward_cm, expect_left=best.left_cm, note="sideways first")
+            fell = await _nudge(robot, best)
+            walked += best.forward_cm
+            move = (best.forward_cm, best.left_cm, best.turned_deg)
+        elif far:  # still far: a whole step in (the small moves are for the end)
+            steps_in += 1
+            d = min(f - NEAR_CM, 12.0)
+            trip.step(kind="step_in", forward=d)
+            fell = await drive(robot, "forward", d, cal)
+            walked += d
+            move = (d, 0.0, 0.0)
+        else:  # in line with the column: forward and back moves only (the sideways ones drift back and forth)
+            pool = [m for m in table if m.axis == "forward"] if abs(l) <= tol_l else table
+            best = min(pool or table, key=lambda m: math.hypot(f - m.forward_cm, l - m.left_cm))
+            gets = math.hypot(f - best.forward_cm, l - best.left_cm)
+            if moves >= cfg.max_fine_moves or gets > math.hypot(f, l) - 0.5:  # out of moves, or none gets it closer
+                if abs(f) <= CELL_OK_CM and abs(l) <= CELL_OK_CM:
+                    trip.step(kind="lined_up", forward=f, left=l, fine_moves=moves, note="as close as its moves get")
+                    return None, walked
+                return f"couldn't line the stamp up with {what} (still {f:+.1f} cm forward, {l:+.1f} cm left)", walked
+            moves += 1
+            trip.step(kind="nudge", move=best.axis, speed=best.speed, seconds=best.seconds,
+                      expect_forward=best.forward_cm, expect_left=best.left_cm)
+            fell = await _nudge(robot, best)
+            walked += best.forward_cm
+            move = (best.forward_cm, best.left_cm, best.turned_deg)
+        if fell:
+            return fell, walked
+        seen = await look_belly(robot, cfg, bcal)
+        if seen[1] is None:  # a foot in the way, a shadow: look once more
+            seen = await look_belly(robot, cfg, bcal)
+        trip.image("look", _last_frame.get("usb"))
+        if seen[1] is None:
+            blind += 1
+            trip.step(kind="look", camera="belly", lost=seen[3], blind=blind)
+            if blind > MAX_BLIND:
+                return f"the belly camera lost the board ({seen[3]})", walked
+            pose = _dead_reckon(before, *move, cfg)  # carry on from where that move should have left it
+            continue
+        was_blind, blind = blind, 0
+        bp, pose, spread = seen[0], seen[1], seen[2]
+        if best is not None and not was_blind:  # what that move really did: from now on, it does about that
+            fwd, lft, _ = sp.moved(before, pose)
+            walked += fwd - best.forward_cm
+            if math.hypot(fwd - best.forward_cm, lft - best.left_cm) < 12.0:  # (a sane measurement)
+                best.forward_cm = 0.5 * (best.forward_cm + fwd)
+                best.left_cm = 0.5 * (best.left_cm + lft)
+
+
+async def _look_while_down(robot: Robot, target, cfg: sp.StampConfig, trip: Trip, standing: sp.Pose) -> None:
+    """Crouched, the stamp on the paper: where the USB camera says it touches, and how far the
+    crouch moved Pupper back (board/trips.py shows both; crouch_shift_cm is tuned by the second)."""
+    loc, pose, spread, why = await look_usb(robot, cfg)
+    if pose is None:
+        trip.step(kind="touch", lost=why)
+        return
+    touch = pose.xy - pose.heading * cfg.stamp_behind_camera_cm + sp.left_of(pose.heading) * cfg.stamp_left_of_camera_cm
+    shift = float((standing.xy - pose.xy) @ standing.heading)  # how far back the crouch took the lens
+    trip.step(kind="touch", x=float(touch[0]), y=float(touch[1]), short_cm=float(touch[1] - target[1]),
+              right_cm=float(touch[0] - target[0]), crouch_shift=shift, height=pose.height_cm,
+              marker_ids=list(loc.markers), spread=spread)
+    log.info("stamp: touching %.1f cm short, %.1f cm right of the cell's middle; the crouch shifted Pupper back %.1f cm",
+             touch[1] - target[1], touch[0] - target[0], shift)
+
+
+async def _stamp_trip_usb(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal: sp.WalkCalibration,
+                          trip: Trip, hold: bool = False, bcal=None) -> Result | None:
+    """The stamping trip steered by the USB camera, looking after every move right up to the
+    crouch: walk in a chunk at a time (as the fisheye trip does), then one small move at a time
+    until the stamp is within the tolerances of the cell's middle. A move shorter than Pupper's
+    shortest step (~8 cm forward) can't be walked: then it backs off a step and comes back in
+    one whole step. None if the USB camera can't see the board at the start (the fisheye steers).
+    bcal: steer by the belly camera instead (its calibration): the fisheye walks Pupper on until
+    the belly camera sees the grid under it, then it steers, and finds the X after the crouch."""
+    res = await robot.switch_to(LOCOMOTION_CONTROLLER)  # standing, ready to walk
+    if not res.ok:
+        return res
+    by_belly = bcal is not None
+    before_top = None
+    if not by_belly:
+        first, _ = await observe(robot)  # the board before the stamp, to find the new X after
+        before_top = first.top if first is not None else None
+        trip.image("before_top", before_top)
+    _belly_last.clear()
+    seen_by = None  # which camera the last look was by (a switch between them isn't judged as a move)
+    gap = None  # the board's near edge from the lens, at the last look (cm)
+    blind = 0  # steps walked on without a look: the fisheye has lost the board, the belly camera doesn't see it yet
+
+    board_h = _layout().size[1]
+    fwd_min = smallest_step(cal.forward, "forward")  # what the shortest bursts cover
+    back_min = smallest_step(cal.backward or cal.forward, "forward")
+    tol_f, tol_l = cfg.forward_tolerance_cm, cfg.lateral_tolerance_cm
+    walked = 0.0
+    pose, asked, last = None, None, None
+    stuck, lost, fine, retreats = 0, 0, 0, 0
+    for n in range(cfg.max_steps):
+        if by_belly:
+            loc, now, spread, why = await look_belly(robot, cfg, bcal)
+            camera = "belly"
+            if now is None:  # not over the grid yet: the fisheye walks Pupper on
+                reading, now, spread, why_own = await look_pose(robot, cal)
+                loc, camera = reading, "own"
+                why = f"{why}; and the fisheye: {why_own}" if now is None else why
+            trip.image("look", _last_frame.get("usb") if camera == "belly" else
+                       (loc.debug.get("raw") if loc is not None else _last_frame.get("own")))
+        else:
+            loc, now, spread, why = await look_usb(robot, cfg)
+            camera = "usb"
+            trip.image("look", _last_frame.get("usb"))
+        if now is None:
+            if n == 0:
+                return None  # (can't see the board from the start: the fisheye steers instead)
+            trip.step(kind="look", camera=camera, lost=why)
+            if by_belly and last == "chunk" and gap is not None and gap < CLOSE_GAP_CM and blind < MAX_BLIND_STEPS:
+                # Walking on: the fisheye's markers have gone under Pupper's nose, and the grid isn't under
+                # the belly camera yet. Walk on a little (not back) and look again.
+                blind += 1
+                d = cfg.chunk_cm / 2
+                trip.step(kind="blind", forward=d)
+                fell = await drive(robot, "forward", d, cal)
+                if fell:
+                    return fell
+                walked += d
+                gap -= d
+                asked = None
+                continue
+            lost += 1
+            if lost > 2:
+                return await _back_off(robot, walked, cal, f"the USB camera lost the board ({why})")
+            trip.step(kind="find", forward=-STEP_BACK_CM)  # (the view blocked, or too close): step back, look again
+            fell = await drive(robot, "forward", -STEP_BACK_CM, cal)
+            if fell:
+                return fell
+            walked -= STEP_BACK_CM
+            pose, asked, last = None, None, None
+            continue
+        if camera != "own":
+            trip.rec["steered_by"] = camera
+        before, pose = pose, now
+        if seen_by is not None and seen_by != camera:
+            asked = None  # (two cameras' ideas of the pose differ a little: don't judge that as a move)
+        seen_by = camera
+        gap = pose.y - board_h
+        f, l, th = _errors(pose, target, cfg)
+        ids = list(getattr(loc, "markers", []) or [])
+        fit = getattr(loc, "rms_px", None) if camera == "usb" else getattr(loc, "fit_px", None)
+        entry = dict(kind="look", camera=camera, x=pose.x, y=pose.y, heading_deg=sp.turn_between(sp.FACING, pose.heading),
+                     gap=gap, height=pose.height_cm, markers=len(ids) if camera != "belly" else 4, marker_ids=ids,
+                     spread=spread, forward=f, left=l, turn=th)
+        if fit is not None:
+            entry["fit_px"] = fit
+        if before is not None and asked is not None:  # did the last move do what it was asked?
+            fwd, lft, turned = sp.moved(before, pose)
+            entry.update(asked=asked, moved={"forward": _r(fwd), "left": _r(lft), "turn": _r(turned)})
+            axis = "turn" if last == "turn" else "sideways" if last == "sideways" else "forward"
+            amount = asked[axis]
+            got = {"forward": fwd, "sideways": lft, "turn": turned}[axis]
+            limit = SURPRISE_DEG if axis == "turn" else SURPRISE_CM
+            if abs(got - amount) > abs(amount) + limit or got * amount < 0 and abs(got) > limit:
+                trip.step(**entry)
+                robot.send_speed(0, 0, 0)
+                return Result(False, f"stopped: asked to move {axis} {amount:+.1f}, Pupper moved {fwd:+.1f} cm"
+                              f" forward, {lft:+.1f} cm left and turned {turned:+.1f} deg. Something is wrong"
+                              " (slipping, the stamp catching, or the legs sagging): check Pupper before stamping"
+                              " again")
+            if abs(got) < STUCK_FRACTION * abs(amount) and axis != "turn":
+                stuck += 1
+                if stuck >= 2:
+                    trip.step(**entry)
+                    return await _back_off(robot, walked, cal, f"Pupper isn't moving for small corrections"
+                                           f" ({axis} {amount:+.1f} moved {got:+.1f}): run board/calibrate_walk.py")
+        trip.step(**entry)
+        log.info("stamp %s (%s camera): stamp %+.1f cm forward, %+.1f cm left, turn %+.1f deg",
+                 ttt.cell_name(cell), camera, f, l, th)
+
+        g = cfg.steer_gain
+        far = gap > APPROACH_GAP_CM and f > gap - HOME_GAP_CM
+        if not far and abs(th) > cfg.big_turn_deg:  # badly turned: turn in place first
+            last, asked = "turn", {"turn": th}
+            fell = await drive(robot, "turn", th, cal)
+        elif not far and abs(l) > cfg.big_side_cm:  # far off to the side: step across first
+            last, asked = "sideways", {"sideways": l}
+            fell = await drive(robot, "sideways", l, cal)
+        elif f > cfg.final_cm + MIN_CHUNK_CM:  # walk in a chunk, steering out part of the error on the way
+            d = min(cfg.chunk_cm, f - cfg.final_cm, gap - HOME_GAP_CM if far else cfg.chunk_cm)
+            d = max(d, MIN_CHUNK_CM)
+            turn = g * th
+            left = g * l - _turn_shift(d, turn)
+            last, asked = "chunk", {"forward": d, "left": left, "turn": turn}
+            walked += d
+            fell = await drive_steered(robot, d, left, turn, cal)
+        elif by_belly and camera == "own":  # close, but the belly camera doesn't see the grid yet: a step in
+            blind += 1
+            if blind > MAX_BLIND_STEPS + 1:
+                return await _back_off(robot, walked, cal, "over the board, but the belly camera doesn't see the grid"
+                                       " (python3 board/belly.py shows what it sees)")
+            last, asked = "chunk", {"forward": max(f, MIN_CHUNK_CM)}
+            walked += max(f, MIN_CHUNK_CM)
+            fell = await drive(robot, "forward", max(f, MIN_CHUNK_CM), cal)
+        elif abs(f) <= tol_f and (abs(l) <= tol_l or not worth_moving(cal, "sideways", l, tol_l)):
+            trip.step(kind="lined_up", forward=f, left=l, fine_moves=fine)  # (sideways: as close as the shortest step allows)
+            break
+        else:  # the last few cm: one precise move, then look again
+            fine += 1
+            if fine > cfg.max_fine_moves or retreats > MAX_RETREATS:
+                if abs(f) <= CELL_OK_CM and abs(l) <= CELL_OK_CM:
+                    trip.step(kind="lined_up", forward=f, left=l, fine_moves=fine - 1, note="as close as it got")
+                    break
+                return await _back_off(robot, walked, cal, f"couldn't line the stamp up with {ttt.cell_name(cell)}"
+                                       f" (still {f:+.1f} cm forward, {l:+.1f} cm left)")
+            if abs(f) <= tol_f:  # only sideways is off
+                last, asked = "sideways", {"sideways": l}
+                fell = await drive(robot, "sideways", l, cal)
+            elif f >= fwd_min:  # forward, drifting out the sideways error on the way
+                last, asked = "chunk", {"forward": f, "left": l}
+                walked += f
+                fell = await drive_steered(robot, f, l, 0.0, cal)
+            elif f <= -back_min:  # past it: straight back
+                last, asked = "chunk", {"forward": f}
+                walked += f
+                fell = await drive(robot, "forward", f, cal)
+            else:  # shorter than Pupper's shortest step: back off, so the next step in is a whole one
+                retreats += 1
+                b = max(back_min, fwd_min + 1.0 - f) if f > 0 else fwd_min + 1.0 - f
+                trip.step(kind="retreat", forward=-b, needed=f)
+                last, asked = "chunk", {"forward": -b}
+                walked -= b
+                fell = await drive(robot, "forward", -b, cal)
+        if fell:
+            return fell
+        if abs(walked) > cfg.max_walk_cm:
+            return await _back_off(robot, walked, cal, "the walk got too long; gave up")
+    else:
+        return await _back_off(robot, walked, cal, f"couldn't line up with {ttt.cell_name(cell)} in {cfg.max_steps} looks")
+
+    if by_belly:
+        return await _press_and_check_belly(robot, cell, target, cfg, cal, trip, hold, walked, bcal)
+    standing = pose
+
+    async def while_down():
+        await _look_while_down(robot, target, cfg, trip, standing)
+
+    return await _press_and_check(robot, cell, target, cfg, cal, trip, hold, walked, before_top, while_down)
+
+
+async def start_stamping(robot: Robot, cell: int, hold: bool = False) -> Result:
     """Queue the stamping job (the reply says it was accepted, as for any move)."""
     cfg, cal = sp.StampConfig.load(), sp.WalkCalibration.load()  # read fresh: edits apply without a restart
     note = await prepare_to_move(robot)  # stops follow mode
 
     async def job() -> Result:
         try:
-            res = await stamp_cell(robot, cell, cfg, cal)  # (sets stamping["crouched"] once it presses)
+            res = await stamp_cell(robot, cell, cfg, cal, hold)  # (sets stamping["crouched"] once it presses)
             stamping["result"] = res
             return res
         finally:
             stamping["running"] = False
 
     # Busy from the moment it's queued: a pupper_move before the job starts must wait for it too.
-    stamping.update(running=True, cell=cell, result=None, since=time.monotonic(), crouched=False)
+    stamping.update(running=True, cell=cell, result=None, since=time.monotonic(), crouched=False,
+                    holding=False, trip=None)
     queued = await robot.queue(f"stamp {ttt.cell_name(cell)}", job, 30.0, then=LOCOMOTION)
     if not queued.ok:
         stamping["running"] = False
@@ -535,6 +1309,178 @@ def stamping_ready(robot: Robot) -> str:
     if robot.fallen:
         return "Pupper has fallen over"
     return ""
+
+
+# ------------------------------------------------------------ stamping tests
+# board/stamp_test.py drives these through robot/server.py's /board/... endpoints (not Gemini's tools):
+# stamp cells one after another, walking back to the start in between, and note where each landed.
+HOME_TOL_CM, HOME_TOL_DEG = 2.0, 3.0  # back at the start to within this (forward: half the shortest step)
+HOME_MAX_MOVES = 8
+going = {"running": False, "result": None}  # the last walk back to the start
+
+
+def _belly_steering() -> tuple[sp.StampConfig, object] | None:
+    """(stamp config, belly calibration) when the belly camera steers (and is calibrated), else None."""
+    cfg = sp.StampConfig.load()
+    if cfg.steer_camera != "belly" or not belly_camera():
+        return None
+    bcal = belly_calibration()
+    return (cfg, bcal) if bcal is not None else None
+
+
+async def stamp_test_pose(robot: Robot) -> dict:
+    """Where Pupper is on the board, from one averaged look: the start of a test. Steering by the
+    belly camera (Pupper started over the grid), from it; else from the fisheye."""
+    w, h = _layout().size
+    belly_mode = _belly_steering()
+    if belly_mode is not None:
+        cfg, bcal = belly_mode
+        bp, pose, spread, why = await look_belly(robot, cfg, bcal)
+        if pose is not None:
+            landing = sp.stamp_point(pose, cfg)
+            return {"success": True, "message": "", "camera": "belly", "x": _r(pose.x), "y": _r(pose.y),
+                    "heading_deg": _r(sp.turn_between(sp.FACING, pose.heading)), "gap": _r(pose.y - h),
+                    "right_of_middle": _r(landing[0] - w / 2), "height": _r(bp.height_cm), "spread": _r(spread),
+                    "landing": [_r(landing[0]), _r(landing[1])], "markers": len(bp.markers)}
+    cal = sp.WalkCalibration.load()
+    reading, pose, spread, why = await look_pose(robot, cal)
+    if pose is None:
+        return {"success": False, "message": why}
+    return {"success": True, "message": "", "camera": "own", "x": _r(pose.x), "y": _r(pose.y),
+            "heading_deg": _r(sp.turn_between(sp.FACING, pose.heading)), "gap": _r(pose.y - h),
+            "right_of_middle": _r(pose.x - w / 2), "height": _r(pose.height_cm), "spread": _r(spread),
+            "markers": len(reading.markers)}
+
+
+async def go_to_belly(robot: Robot, home: sp.Pose, cfg: sp.StampConfig, cal: sp.WalkCalibration, bcal) -> Result | None:
+    """Back to the start by the belly camera: its landing spot lined up with the start's (to within
+    HOME_TOL_CM). None if the belly camera doesn't see the board from here (the fisheye goes instead)."""
+    res = await robot.switch_to(LOCOMOTION_CONTROLLER)
+    if not res.ok:
+        return res
+    bp, pose, spread, why = await look_belly(robot, cfg, bcal)
+    if pose is None:
+        return None
+    target = sp.stamp_point(home, cfg)
+    out, _ = await _belly_line_up(robot, target, cfg, cal, _NoTrip(), bcal, (bp, pose, spread), "the start",
+                                  tol=HOME_TOL_CM)
+    if isinstance(out, Result):
+        return out
+    if out is not None:
+        return Result(False, out)
+    _, now, _, _ = await look_belly(robot, cfg, bcal)
+    off = (sp.stamp_point(now, cfg) - target) if now is not None else None
+    return Result(True, "back at the start (belly camera" + (f": {np.linalg.norm(off):.1f} cm off)" if off is not None else ")"))
+
+
+async def go_to(robot: Robot, home: sp.Pose, cal: sp.WalkCalibration) -> Result:
+    """Walk to `home` (the lens's place and Pupper's heading on the board), the biggest error
+    first, looking after every move. As close as the shortest steps allow: about 2 cm sideways,
+    3 deg, and only about 4 cm forward (the shortest forward step is ~7 cm)."""
+    res = await robot.switch_to(LOCOMOTION_CONTROLLER)
+    if not res.ok:
+        return res
+    for _ in range(HOME_MAX_MOVES):
+        _, now, _, why = await look_pose(robot, cal)
+        if now is None:
+            return Result(False, f"lost sight of the board ({why})")
+        fwd, left, turn = sp.moved(now, home)  # what's still to go, along Pupper's heading now
+        if worth_moving(cal, "turn", turn, HOME_TOL_DEG):
+            axis, amount = "turn", turn
+        elif worth_moving(cal, "forward", fwd, HOME_TOL_CM):
+            axis, amount = "forward", fwd
+        elif worth_moving(cal, "sideways", left, HOME_TOL_CM):
+            axis, amount = "sideways", left
+        else:
+            return Result(True, f"back at the start (off by {fwd:+.1f} cm forward, {left:+.1f} cm left,"
+                          f" {turn:+.1f} deg)")
+        fell = await drive(robot, axis, amount, cal)
+        if fell:
+            return fell
+    return Result(False, f"couldn't get back to the start in {HOME_MAX_MOVES} moves")
+
+
+async def stamp_test_go_home(robot: Robot, x: float, y: float, heading_deg: float) -> Result:
+    """Queue the walk back to the start (a stamp_test_pose)."""
+    if stamping["running"] or going["running"]:
+        return Result(False, "Pupper is still busy with the last stamp or walk")
+    cal = sp.WalkCalibration.load()
+    home = sp.Pose(x, y, sp.rotate(sp.FACING, heading_deg), 0.0)
+    note = await prepare_to_move(robot)
+
+    belly_mode = _belly_steering()
+
+    async def job() -> Result:
+        try:
+            res = await go_to_belly(robot, home, belly_mode[0], cal, belly_mode[1]) if belly_mode else None
+            if res is None:  # (not steering by the belly camera, or it doesn't see the board from here)
+                res = await go_to(robot, home, cal)
+            going["result"] = res
+            return res
+        finally:
+            going["running"] = False
+
+    going.update(running=True, result=None)
+    queued = await robot.queue("walk back to the start", job, 15.0, then=LOCOMOTION)
+    if not queued.ok:
+        going["running"] = False
+    return with_note(note, queued)
+
+
+async def stamp_test_start(robot: Robot, cell: int, hold: bool = False) -> Result:
+    """Queue a stamping trip to cell (0-8) outside a game; hold: wait over the cell before crouching."""
+    if stamping["running"] or going["running"]:
+        return Result(False, "Pupper is still busy with the last stamp or walk")
+    not_ready = stamping_ready(robot)
+    if not_ready:
+        return Result(False, not_ready)
+    return await start_stamping(robot, cell, hold)
+
+
+async def stamp_test_nudge(robot: Robot, forward: float = 0.0, left: float = 0.0, turn: float = 0.0,
+                           seconds: float = 0.3) -> Result:
+    """One timed move at any speed, below the walking minimums too (board/belly.py --steps
+    measures what Pupper's smallest moves really do). Capped at gentle speeds and 2 s."""
+    if stamping["running"] or going["running"]:
+        return Result(False, "Pupper is still busy with the last stamp or walk")
+    vx, vy = float(np.clip(forward, -0.3, 0.3)), float(np.clip(left, -0.3, 0.3))
+    wz, secs = float(np.clip(turn, -40.0, 40.0)), float(np.clip(seconds, 0.05, 2.0))
+
+    async def job() -> Result:
+        res = await robot.switch_to(LOCOMOTION_CONTROLLER)
+        if not res.ok:
+            return res
+        end = robot.now() + secs
+        while robot.now() < end - 1e-6:
+            if robot.fallen:
+                robot.send_speed(0, 0, 0)
+                return Result(False, FELL_MESSAGE)
+            robot.send_speed(vx, vy, wz)
+            await robot.sleep(1.0 / LLM_CMD_RATE)
+        robot.send_speed(0, 0, 0)
+        await robot.sleep(SETTLE_S)
+        return Result(True, f"nudged {vx:+.2f} m/s forward, {vy:+.2f} left, {wz:+.0f} deg/s for {secs:.2f} s")
+
+    return await robot.queue("nudge", job, secs + SETTLE_S, then=LOCOMOTION)
+
+
+def stamp_test_continue() -> Result:
+    """The person has measured: crouch now."""
+    if _go_on is None:
+        return Result(False, "Pupper isn't holding over a cell")
+    _go_on.set()
+    return Result(True, "going on")
+
+
+def stamp_test_status(robot: Robot) -> dict:
+    def res(r):
+        return None if r is None else r.as_dict()
+    cell = stamping.get("cell")
+    return {"stamping": {"running": stamping["running"], "cell": None if cell is None else cell + 1,
+                         "holding": stamping.get("holding", False), "crouched": stamping.get("crouched", False),
+                         "trip": stamping.get("trip"), "result": res(stamping.get("result"))},
+            "going": {"running": going["running"], "result": res(going["result"])},
+            "queue": robot.status()}
 
 
 # ============================================================ what the robot does

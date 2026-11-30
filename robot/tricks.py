@@ -22,6 +22,9 @@ max_body_angle_deg (the tilt e-stop while the trick plays; default 60).
 Optional replaced_by: another trick's name. While that trick is installed, this
 one is left out (no controller, not offered to Gemini): sit and
 stand_sit_shake_sit_stand step aside once your sit_stay_shake is in.
+Optional hidden: true. The trick is installed (it has its controller) but not
+offered to Gemini: one that another behavior plays, like stamp_press, the
+tic-tac-toe stamping crouch.
 
 Two kinds of policy trick. A playback trick plays one reference motion from
 start to finish; its tracking policy keeps Pupper balanced while it plays. An
@@ -122,6 +125,7 @@ class Trick:
     exit_clip: str | None = None
     walk_path: Path | None = None  # a walking interactive trick's walking policy
     walk: WalkConfig | None = None  # ... and its speeds (trick.yaml's walk block)
+    hidden: bool = False  # installed, but not offered to Gemini (another behavior plays it)
 
     @property
     def interactive(self) -> bool:
@@ -249,6 +253,7 @@ def load_tricks(trick_dir: Path = TRICK_DIR) -> dict[str, Trick]:
             exit_clip=exit_clip,
             walk_path=walk_path,
             walk=walk,
+            hidden=bool(spec.get("hidden", False)),
         )
     return {name: t for name, t in tricks.items() if replaced_by.get(name) not in tricks}
 
