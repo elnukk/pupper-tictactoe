@@ -127,7 +127,16 @@ new X with the same camera, then backs off.
 Calibrate with Pupper standing over the board, its stamp over empty paper and inked: it crouches
 once, stands up, finds the new X, and saves where it landed from where the camera stood
 (`board/belly_calibration.yaml`, the median of the last 10). Until it's calibrated, the fisheye
-steers. With the USB camera on the belly, the board is read with the fisheye.
+steers.
+
+In a game the belly camera also reads the board (the fisheye can't make out the marks). On the
+person's turn Pupper rests just off the grid (`REST_GAP_CM`: the camera 15 cm past the grid's near
+edge, front feet off it). On its own turn it walks straight in, looking down every 5 cm, until it's
+over the middle square. Its front feet and the clear tube in front of the camera hide a different
+few cells at each stop, so each cell is read from the nearest stop that saw its middle
+(`belly.read_cells`; the frames are saved as `~/board_look/belly_read_*.jpg`). A cell no stop saw
+is filled in from the game so far. If it can't be, Pupper asks which cell the person played. It
+then stamps from the middle and backs off to rest again.
 
 ### Steering by the USB camera (`steer_camera: usb` in `stamp.yaml`)
 

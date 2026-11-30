@@ -210,10 +210,15 @@ async def look_pose(robot: Robot, cal: sp.WalkCalibration, n: int = LOOK_FRAMES)
     return best, pose, spread, ""
 
 
-async def read_board(robot: Robot) -> tuple[str | None, str]:
+async def read_board(robot: Robot, stay: bool = False, their_move: int | None = None) -> tuple[str | None, str]:
     """(board as 9 characters, "") from the board camera, or (None, why not). A cell
     the USB camera can't read (out of its frame, or covered) is read with Pupper's
-    own camera instead, when that one reads it."""
+    own camera instead, when that one reads it. Steering by the belly camera, Pupper
+    walks onto the board to read it (_read_board_belly): stay, to stamp from there;
+    then a board may come with a note (cells nobody saw, still "?")."""
+    belly_mode = _belly_steering()
+    if belly_mode is not None:
+        return await _read_board_belly(robot, *belly_mode, stay, their_move)
     reading, why = await observe(robot)
     board = None if reading is None else "".join(m for row in reading.grid for m in row)
     if usb_board_camera() and reading is not None:
@@ -454,7 +459,7 @@ def worth_moving(cal: sp.WalkCalibration, axis: str, amount: float, tol: float) 
 
 # ------------------------------------------------------------ the stamping job
 async def stamp_cell(robot: Robot, cell: int, cfg: sp.StampConfig, cal: sp.WalkCalibration,
-                     hold: bool = False) -> Result:
+                     hold: bool = False, rest: bool = False) -> Result:
     """The stamping job: walk the stamp over `cell` (0-8), crouch, back off, check where it
     landed. Every trip goes into the trip log (~/board_look/trips.jsonl). hold: stand still
     over the cell before crouching until stamp_test_continue() (for measuring by eye)."""
@@ -466,7 +471,7 @@ async def stamp_cell(robot: Robot, cell: int, cfg: sp.StampConfig, cal: sp.WalkC
         if cfg.steer_camera == "belly":
             bcal = belly_calibration() if belly_camera() else None
             if bcal is not None:
-                res = await _stamp_trip_belly(robot, cell, target, cfg, cal, trip, hold, bcal)
+                res = await _stamp_trip_belly(robot, cell, target, cfg, cal, trip, hold, bcal, rest)
             if res is None:
                 trip.rec["steered_by"] = ("own (the belly camera isn't calibrated: board/belly.py --calibrate)"
                                           if belly_camera() else "own (no belly camera)")
@@ -915,7 +920,7 @@ async def _nudge(robot: Robot, move) -> Result | None:
 
 
 async def _stamp_trip_belly(robot: Robot, cell: int, target, cfg: sp.StampConfig, cal: sp.WalkCalibration,
-                            trip: Trip, hold: bool, bcal) -> Result:
+                            trip: Trip, hold: bool, bcal, rest: bool = False) -> Result:
     """The stamping trip steered by the belly camera alone. Pupper starts square in front of the
     board, so it walks straight in, looking down after each step, until the grid is under it;
     then lines the stamp up with its measured small moves, one at a time, each checked from
@@ -941,6 +946,8 @@ async def _stamp_trip_belly(robot: Robot, cell: int, target, cfg: sp.StampConfig
             return fell
         walked += BELLY_APPROACH_CM
 
+    if rest:  # (a game's stamp: back off to rest afterwards, for the person's turn, not just to where it began)
+        walked += max(0.0, _rest_y() - (bp.y + walked))
     out, lined = await _belly_line_up(robot, target, cfg, cal, trip, bcal, (bp, pose, spread), ttt.cell_name(cell))
     walked += lined
     if isinstance(out, Result):
@@ -948,6 +955,190 @@ async def _stamp_trip_belly(robot: Robot, cell: int, target, cfg: sp.StampConfig
     if out is not None:
         return await _back_off(robot, walked, cal, out)
     return await _press_and_check_belly(robot, cell, target, cfg, cal, trip, hold, walked, bcal)
+
+
+# ------------------------------------------------------------ reading the board from the belly
+# (2026-11-29) Resting off the grid on the person's turn, the belly camera can't read the marks.
+# On Pupper's turn it walks straight in, looking down every READ_STEP_CM, until it's over the
+# middle square: its front feet and the clear tube in front of the camera hide a different few
+# cells from each stop, so each cell is taken from the nearest stop that saw all of its middle.
+# Then it stamps from there, and backs off to rest (REST_GAP_CM) for the person's turn.
+REST_GAP_CM = 15.0  # resting: the camera this far beyond the grid's near edge (its front feet off the grid)
+READ_STEP_CM = 5.0  # walking in to read: a look every this far ...
+READ_END_CM = 1.0  # ... until the camera is over the middle square, this far short of its middle
+READ_MAX_STOPS = 9
+READ_WAIT_S = 120.0  # pupper_move waits at most this long for the walk in and the reading
+_belly_in: dict = {"in": False, "y": None}  # walked in to read and stayed (y: the camera, board cm)
+
+
+def _rest_y() -> float:
+    """Where the belly camera rests (board y, cm), off the grid's near edge."""
+    layout = _layout()
+    return layout.grid_origin[1] + 3 * layout.cell + REST_GAP_CM
+
+
+async def _wait_for_job(robot: Robot, name: str, job, seconds: float, timeout: float):
+    """Queue a job (as every motion is) and wait for what it returns; (None, why) if a stop
+    cleared it or it took too long."""
+    stops = robot.stops
+    done = asyncio.get_running_loop().create_future()
+
+    async def wrapped():
+        try:
+            out = await job()
+        except BaseException:
+            if not done.done():
+                done.set_result(None)
+            raise
+        if not done.done():
+            done.set_result(out)
+        return out[0] if isinstance(out, tuple) else out
+
+    queued = await robot.queue(name, wrapped, seconds, then=LOCOMOTION)
+    if not queued.ok:
+        return None, queued.message
+    end = time.monotonic() + timeout
+    while not done.done():
+        if robot.stops != stops:
+            return None, "stopped"
+        if time.monotonic() > end:
+            return None, f"{name} took too long"
+        await asyncio.sleep(0.25)
+    out = done.result()
+    return (out, "") if out is not None else (None, "stopped")
+
+
+async def _read_walking_in(robot: Robot, cfg: sp.StampConfig, cal: sp.WalkCalibration, bcal, stay: bool):
+    """The job: walk in reading, as above. (board, why, cells no stop saw): board None if the
+    belly camera never saw the board; a cell no stop saw is "?". stay: stay over the middle
+    square (to stamp next), else back to rest."""
+    import belly
+    import cv2
+    res = await robot.switch_to(LOCOMOTION_CONTROLLER)
+    if not res.ok:
+        return None, res.message, []
+    layout = _layout()
+    end_y = layout.grid_origin[1] + 1.5 * layout.cell + READ_END_CM
+    best: list = [None] * 9  # per cell: ((a "?", distance), mark) of the best stop that saw it
+    y, why, stops = None, "", 0  # the camera's board y (by its last look and what it walked since)
+    blind = 0.0  # walked in before the belly camera saw the board
+    for stop in range(READ_MAX_STOPS + 1):
+        bp, pose, _, why = await look_belly(robot, cfg, bcal)
+        if bp is not None:
+            y = bp.y
+            frame = _belly_last["frame"]
+            cells = await asyncio.to_thread(belly.read_cells, frame, bp, layout)
+            stops += 1
+            try:
+                cv2.imwrite(str(Path.home() / "board_look" / f"belly_read_{stops}.jpg"), frame)
+            except Exception:
+                pass
+            for i, c in enumerate(cells):
+                if c.in_view < belly.CELL_SEEN:
+                    continue
+                cx, cy = layout.cell_center(c.row, c.col)
+                key = (c.mark == "?", math.hypot(cx - bp.x, cy - bp.y))  # a clear mark first, then the nearest
+                if best[i] is None or key < best[i][0]:
+                    best[i] = (key, c.mark)
+            log.info("belly read %d at (%.1f, %.1f): %s", stops, bp.x, bp.y,
+                     "".join(c.mark if c.in_view >= belly.CELL_SEEN else "_" for c in cells))
+            if all(b is not None and b[1] != "?" for b in best) or y <= end_y + 1.0:
+                break
+            turn = sp.turn_between(pose.heading, sp.FACING)
+            if abs(turn) > cfg.big_turn_deg:  # (each step turns it right a little)
+                fell = await drive(robot, "turn", turn, cal)
+                if fell:
+                    return None, fell.message, []
+            step = min(READ_STEP_CM, y - end_y)
+        elif stop == READ_MAX_STOPS or (y is None and blind >= 3 * BELLY_APPROACH_CM):
+            break
+        elif y is None:  # not over the board yet: a longer step in
+            step = BELLY_APPROACH_CM
+            blind += step
+        elif y - end_y <= 1.0:
+            break
+        else:  # lost it on the way (a foot, a shadow): on in
+            step = min(READ_STEP_CM, y - end_y)
+        fell = await drive(robot, "forward", step, cal)
+        if fell:
+            return None, fell.message, []
+        if y is not None:
+            y -= step
+    if stops == 0:
+        await drive(robot, "forward", -blind, cal)
+        return None, f"the belly camera never saw the board walking in ({why})", []
+    if stay:
+        _belly_in.update(**{"in": True, "y": y})
+    else:
+        await drive(robot, "forward", -max(0.0, _rest_y() - y), cal)  # back to rest
+    board = "".join(b[1] if b is not None else "?" for b in best)
+    return board, "", [i for i, b in enumerate(best) if b is None]
+
+
+def _fill_unseen(board: str, unseen: list[int], their_move: int | None) -> str:
+    """The cells no stop saw, from what the game knows: a mark stays where it was; Pupper's last
+    stamp is where it pressed; the rest are empty once the person's one new mark has been seen
+    (or they said where it is). Otherwise they stay "?"."""
+    if game is None or not unseen:
+        return board
+    b = list(board)
+    expect = 1 if (game.pending is not None or game.turn(game.last) == "person") else 0
+    seen_new = sum(1 for i in range(9) if i not in unseen and game.last[i] == "." and b[i] == game.person)
+    for i in unseen:
+        if game.last[i] in "XO":
+            b[i] = game.last[i]
+        elif i == game.pending and stamping.get("crouched") and stamping.get("cell") == i:
+            b[i] = game.pupper
+        elif their_move is not None:
+            b[i] = game.person if i == their_move else "."
+        elif seen_new >= expect:
+            b[i] = "."
+    return "".join(b)
+
+
+async def _read_board_belly(robot: Robot, cfg: sp.StampConfig, bcal, stay: bool,
+                            their_move: int | None) -> tuple[str | None, str]:
+    cal = sp.WalkCalibration.load()
+    if _belly_in["in"]:  # still over the middle square from the last read
+        stay = True
+    out, why = await _wait_for_job(robot, "walk in to read the board",
+                                   lambda: _read_walking_in(robot, cfg, cal, bcal, stay), 30.0, READ_WAIT_S)
+    if out is None:
+        return None, f"Pupper couldn't read the board: {why}"
+    board, why, unseen = out
+    if board is None:
+        return None, (f"Pupper couldn't read the board: {why}. Ask the person to put Pupper back just off the"
+                      " board's near edge, facing it, in line with the middle column.")
+    board = _fill_unseen(board, unseen, their_move)
+    hidden = [i for i in unseen if board[i] == "?"]
+    if hidden:
+        return board, (f"(Pupper's own feet hid {', '.join(ttt.cell_name(i) for i in hidden)} from its belly"
+                       " camera: ask the person which cell they just played, then call pupper_move again with"
+                       " their_move.)")
+    return board, ""
+
+
+async def back_to_rest(robot: Robot) -> None:
+    """After reading the board and staying on it without stamping: queue the walk back to rest."""
+    if not _belly_in["in"]:
+        return
+    belly_mode = _belly_steering()
+    _belly_in["in"] = False
+    if belly_mode is None:
+        return
+    cfg, bcal = belly_mode
+    cal = sp.WalkCalibration.load()
+    y0 = _belly_in.get("y")
+
+    async def job() -> Result:
+        bp, _, _, _ = await look_belly(robot, cfg, bcal)
+        y = bp.y if bp is not None else y0
+        if y is None:
+            return Result(False, "don't know where Pupper is: not backing off")
+        fell = await drive(robot, "forward", -max(0.0, _rest_y() - y), cal)
+        return fell or Result(True, "backed off the board")
+
+    await robot.queue("back off the board", job, 10.0, then=LOCOMOTION)
 
 
 MAX_BLIND = 2  # moves made by estimate in a row (the belly camera lost the board: its feet in the way, a shadow)
@@ -1275,18 +1466,19 @@ async def _stamp_trip_usb(robot: Robot, cell: int, target, cfg: sp.StampConfig, 
     return await _press_and_check(robot, cell, target, cfg, cal, trip, hold, walked, before_top, while_down)
 
 
-async def start_stamping(robot: Robot, cell: int, hold: bool = False) -> Result:
+async def start_stamping(robot: Robot, cell: int, hold: bool = False, rest: bool = False) -> Result:
     """Queue the stamping job (the reply says it was accepted, as for any move)."""
     cfg, cal = sp.StampConfig.load(), sp.WalkCalibration.load()  # read fresh: edits apply without a restart
     note = await prepare_to_move(robot)  # stops follow mode
 
     async def job() -> Result:
         try:
-            res = await stamp_cell(robot, cell, cfg, cal, hold)  # (sets stamping["crouched"] once it presses)
+            res = await stamp_cell(robot, cell, cfg, cal, hold, rest)  # (sets stamping["crouched"] once it presses)
             stamping["result"] = res
             return res
         finally:
             stamping["running"] = False
+            _belly_in["in"] = False  # (backed off, or it fell)
 
     # Busy from the moment it's queued: a pupper_move before the job starts must wait for it too.
     stamping.update(running=True, cell=cell, result=None, since=time.monotonic(), crouched=False,
@@ -1488,7 +1680,7 @@ async def look_at_board(robot: Robot) -> Result:
     board, why = await read_board(robot)
     if board is None:
         return Result(False, why)
-    return Result(True, describe(board) + " " + referee(board))
+    return Result(True, describe(board) + " " + referee(board) + (f" {why}" if why else ""))
 
 
 async def stand_for_game(robot: Robot) -> str:
@@ -1521,7 +1713,7 @@ async def new_game(robot: Robot, first: str = "person", difficulty: str = "norma
     if board is None:
         return Result(False, why)
     if "?" in board:
-        return Result(False, describe(board))
+        return Result(False, describe(board) + (f" {why}" if why else ""))
     me, them = pupper_is, ttt.other(pupper_is)
     stamps = me == "X"
     how = "stamps its moves" if stamps else "can only stamp X, so the person draws Pupper's O for it"
@@ -1551,18 +1743,27 @@ async def new_game(robot: Robot, first: str = "person", difficulty: str = "norma
                   f" the person is {them}. {turn}")
 
 
-async def pupper_move(robot: Robot) -> Result:
+async def pupper_move(robot: Robot, their_move: int | None = None) -> Result:
+    """Pupper's turn. Steering by the belly camera, it walks onto the board to read it and stays
+    there to stamp; if it won't stamp after all (game over, a problem), it backs off again."""
+    res = await _pupper_move(robot, their_move)
+    if _belly_in["in"] and not stamping["running"]:
+        await back_to_rest(robot)
+    return res
+
+
+async def _pupper_move(robot: Robot, their_move: int | None) -> Result:
     if game is None:
         return Result(False, "No game is going: call new_game first (it carries on a game already on"
                       " the board: ask the person which mark is Pupper's).")
     if stamping["running"] and time.monotonic() - stamping.get("since", 0) < STAMP_MAX_S:
         return Result(False, f"Pupper is still stamping its X in {ttt.cell_name(stamping['cell'])}: wait"
                       " until it has backed off the board.")
-    board, why = await read_board(robot)
+    board, why = await read_board(robot, stay=True, their_move=their_move)
     if board is None:
         return Result(False, why)
     if "?" in board:
-        return Result(False, describe(board))
+        return Result(False, describe(board) + (f" {why}" if why else ""))
     note = ""
     if game.pending is not None and board[game.pending] == ".":  # Pupper's last X isn't there
         stray = [i for i in range(9) if game.last[i] == "." and board[i] == game.pupper]
@@ -1599,7 +1800,7 @@ async def pupper_move(robot: Robot) -> Result:
     move = f"{played}Pupper plays {ttt.cell_name(cell)}: {ttt.reason(board, cell, game.pupper)}.{wins}"
     not_ready = stamping_ready(robot) if game.pupper == "X" else "its stamp only makes X"
     if not not_ready:
-        queued = await start_stamping(robot, cell)
+        queued = await start_stamping(robot, cell, rest=True)
         if queued.ok:
             return Result(True, f"{move} Pupper is walking over to stamp its X now (about half a minute):"
                           " ask the person to keep their hands off the board until Pupper has backed off,"
@@ -1635,7 +1836,8 @@ async def new_game_tool(robot: Robot, first: str = "person", difficulty: str = "
     " or ? (too blurry), cells 1 to 9 from Pupper's side, and during a game whose"
     " turn it is, who won, or what doesn't add up. Call it when someone asks about"
     " the board; during a game, pupper_move already reads it. Trust it over the"
-    " video. Nothing moves.",
+    " video. Nothing moves, unless the belly camera reads the board: then Pupper"
+    " walks onto it to look, and back off again.",
 )
 async def look_at_board_tool(robot: Robot) -> Result:
     return await look_at_board(robot)
@@ -1647,7 +1849,13 @@ async def look_at_board_tool(robot: Robot) -> Result:
     " Pupper goes first): it reads the board itself (no look_at_board first),"
     " checks the game, says what they played, picks Pupper's move and walks over"
     " to stamp Pupper's X there, or says the game is over. If Pupper can't stamp,"
-    " it says so: then ask the person to draw Pupper's X." + " Moves Pupper; stop cancels it.",
+    " it says so: then ask the person to draw Pupper's X. Pupper walks onto the"
+    " board to read it first, so this takes a little while. If it says some cells"
+    " were hidden from it, ask which cell the person played and call it again"
+    " with their_move." + " Moves Pupper; stop cancels it.",
+    their_move=Param("number", "The cell (1-9, from Pupper's side) the person says they just"
+                     " played: only when pupper_move asked for it.", required=False),
 )
-async def pupper_move_tool(robot: Robot) -> Result:
-    return await pupper_move(robot)
+async def pupper_move_tool(robot: Robot, their_move: float | None = None) -> Result:
+    cell = int(their_move) - 1 if their_move is not None and 1 <= int(their_move) <= 9 else None
+    return await pupper_move(robot, cell)

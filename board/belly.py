@@ -370,6 +370,55 @@ def topdown(frame: np.ndarray, pose: BellyPose, layout: Layout, params: Path = u
     return cv2.remap(frame, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
 
+# Reading the marks from the belly (2026-11-29). Pupper's own body is in the picture: the clear tube
+# in front of the camera (top middle, always the same place) and the front feet and shins (left and
+# right; they move with the stance). A cell under any of them can't be read from that spot.
+TUBE_BOX = (0.43, 0.0, 0.67, 0.25)  # the tube, as fractions of the frame: left, top, right, bottom
+FOOT_THICK = 0.045  # (of the frame's width) dark or blue blobs thicker than this are feet, not ink
+CELL_MIDDLE = 0.15  # a cell is read only if its middle (all but this fraction of it on each side) ...
+CELL_SEEN = 0.98  # ... is this much in plain view; what's hidden round its edge is filled in from the paper
+# around it (marks sit near the middle: the stamp within ~3 cm, the person's O round it)
+
+
+def obstruction(frame: np.ndarray) -> np.ndarray:
+    """Where Pupper itself hides the board in a belly frame (bool, frame-sized): the tube, and
+    the feet and shins (dark or blue, and far thicker than any grid line or pen stroke)."""
+    h, w = frame.shape[:2]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    body = gray < 70
+    if frame.ndim == 3:
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        body |= (hsv[..., 0] >= 95) & (hsv[..., 0] <= 130) & (hsv[..., 1] > 100) & (hsv[..., 2] > 50)
+    k = max(3, int(FOOT_THICK * w)) | 1
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    body = cv2.morphologyEx(body.astype(np.uint8), cv2.MORPH_OPEN, disk)  # only the thick blobs are left
+    body = cv2.dilate(body, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k // 2 | 1, k // 2 | 1))) > 0
+    x0, y0, x1, y1 = TUBE_BOX
+    body[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)] = True
+    return body
+
+
+def read_cells(frame: np.ndarray, pose: BellyPose, layout: Layout) -> list:
+    """The 9 cells (board_vision.Cell, row by row from the far row) read from one belly frame, as
+    board_vision reads them from its top-down view. What Pupper's body or the frame's edge hides is
+    filled in from the paper around it first; a cell whose middle is hidden is "?", with in_view
+    (of its middle) below CELL_SEEN: read it from another spot."""
+    from board_vision import BoardReader, TOPDOWN_PX_PER_CM
+    top = topdown(frame, pose, layout)
+    clear = np.where(obstruction(frame), 0, 255).astype(np.uint8)
+    seen = topdown(clear, pose, layout) > 128
+    top = cv2.inpaint(top, (~seen).astype(np.uint8), 5, cv2.INPAINT_TELEA)
+    cells = [c for row in BoardReader(layout)._score(top) for c in row]
+    p, half = TOPDOWN_PX_PER_CM, layout.cell / 2 * (1 - 2 * CELL_MIDDLE)
+    for c in cells:
+        cx, cy = layout.cell_center(c.row, c.col)
+        part = seen[int((cy - half) * p):int((cy + half) * p), int((cx - half) * p):int((cx + half) * p)]
+        c.in_view = float(part.mean()) if part.size else 0.0
+        if c.in_view < CELL_SEEN:
+            c.mark = "?"
+    return cells
+
+
 def find_new_x(before_top: np.ndarray, after_top: np.ndarray, near_xy, radius_cm: float = 12.0):
     """The stamp's new X between two top-down views (topdown()): (x, y, ink cm2) board cm, the
     stamp-sized new ink nearest near_xy within radius_cm, or None. Pupper's feet (and the corner

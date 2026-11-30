@@ -66,12 +66,16 @@ def best_moves(board: str, me: str) -> list[int]:
 
 
 def choose(board: str, me: str, difficulty: str = "normal", rng: random.Random | None = None) -> int:
-    """Pupper's move. Every level takes a win that's right there; normal and easy
-    sometimes play a random move instead of the best one, so people can win."""
+    """Pupper's move. Its first move is always the center (cell 5) when that's free:
+    the cell it stamps best, straight ahead of where it starts. After that, every
+    level takes a win that's right there; normal and easy sometimes play a random
+    move instead of the best one, so people can win."""
     rng = rng or random.Random()
     cells = empty_cells(board)
     if not cells:
         raise ValueError("the board is full")
+    if me not in board and 4 in cells:
+        return 4
     wins = [i for i in cells if winner(place(board, i, me))]
     if wins:
         return rng.choice(wins)
