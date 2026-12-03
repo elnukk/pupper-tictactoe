@@ -20,8 +20,15 @@ if [ $KIOSK = 1 ] && [ ! -s "$KEY_FILE" ]; then
   echo "Missing $KEY_FILE. Run robot/setup.sh, or create it with:  mkdir -p $(dirname $KEY_FILE) && (umask 077; cat > $KEY_FILE)"; exit 1
 fi
 
-if pgrep -f "[r]os2_control_node" >/dev/null; then
+if pgrep -f "[g]emini_pupper.launch.py" >/dev/null; then
   echo "[1/3] robot stack already running"
+elif pgrep -f "[r]os2_control_node" >/dev/null; then
+  # e.g. the course's own launch (ros2 launch neural_controller launch.py): no cmd_vel_mux,
+  # so every speed the server sends goes nowhere, and gemini_walk would be loaded from a
+  # stale parameter file (an old policy).
+  echo "Another robot stack is running (not robot/launch/gemini_pupper.launch.py), so Pupper"
+  echo "wouldn't move for Gemini. Stop it with robot/stop.sh, then run this again."
+  exit 1
 else
   echo "[1/3] starting robot stack (about a minute; log $LOG/robot.log)"
   rm -f $LOG/controllers_ready

@@ -13,15 +13,13 @@ import math
 
 from basics import PREPARES_MOVE
 from part3_follow import prepare_to_move
-from robot_api import FELL_MESSAGE, LIMITS, LLM_CMD_RATE, LOCOMOTION, LOCOMOTION_CONTROLLER, MoveLimits, Result, Robot, not_written, with_note  # noqa: F401
+from robot_api import FELL_MESSAGE, LIMITS, LLM_CMD_RATE, LOCOMOTION, LOCOMOTION_CONTROLLER, SPEEDS, MoveLimits, Result, Robot, not_written, with_note  # noqa: F401
 from tool_registry import Param, tool
 
-# "Run" means at least this fast, in m/s (the locomotion policy switches to its
-# running gait above about 0.5 m/s).
-RUN_MIN_SPEED = 1.0
-RUN_DEFAULT_SPEED = 1.2
-# The default walking and turning speeds come from robot.speeds(): 0.4 m/s and
-# 60 deg/s in locomotion mode, and a walking trick's own (the spider's are slower).
+# The locomotion policy (robot/walk_policy.json, the joystick square button's test
+# policy) can't run: it walks at most LIMITS.vx_max (0.3 m/s). The default walking
+# and turning speeds come from robot.speeds(): SPEEDS.walk (0.25 m/s) and SPEEDS.turn
+# (45 deg/s) in locomotion mode, and a walking trick's own (the spider's are slower).
 
 
 # ============================================================ what the robot does
@@ -33,7 +31,7 @@ def check_move(vx: float, vy: float, wz_deg: float, duration: float, limits: Mov
     TODO 2 (Part 2) ------------------------------------------------------------
     Gemini reads:        the string you return, word for word, as the tool's
                          reply. "too fast" leaves Gemini guessing; "too fast:
-                         |vx|<=1.5 m/s" lets it retry at a speed that works.
+                         |vx|<=0.3 m/s" lets it retry at a speed that works.
     Must always be true: refuse anything too fast, too slow to move at all, a
                          duration that isn't more than 0 and at most
                          duration_max, and a move that would travel farther
@@ -44,8 +42,8 @@ def check_move(vx: float, vy: float, wz_deg: float, duration: float, limits: Mov
     Tests check:         - good moves (even exactly at a limit) -> None
                          - each bad move -> a non-empty reason
                          - the reason contains the limit's number, as Python
-                           prints it: vx_max "1.5", vy_max "0.5", wz_max
-                           "114.0", duration_max "20.0", distance_max "7.0".
+                           prints it: vx_max "0.3", vy_max "0.3", wz_max
+                           "57.0", duration_max "20.0", distance_max "7.0".
                            Passes: f"... at most {limits.duration_max} s"
                            Fails:  "too long", or "{limits.duration_max:.0f}" ("20")
     Test:                python3 lab/test.py todo2
@@ -141,18 +139,17 @@ async def walk(robot: Robot, vx: float, vy: float, wz_deg: float, duration: floa
 # parameter's description) and their bodies.
 #   - turn is the warm-up: one number to work out (which way), one call. It shows
 #     you the whole path: Gemini's words -> numbers -> walk -> the robot.
-#   - move is the real challenge: four parameters, defaults, and the "run" rule.
+#   - move is the real challenge: three parameters and their defaults.
 #   - Put the robot's real limits in the words: LIMITS.vx_max and the others
-#     (robot/robot_api.py), RUN_MIN_SPEED, and the defaults. Add PREPARES_MOVE.
+#     (robot/robot_api.py), and the defaults. Add PREPARES_MOVE.
 #   Tests check:
 #   - each tool's description is 20+ characters, and every parameter is described
 #   - turn left sends +wz, right -wz, about the angle asked for, with vx = vy = 0
-#   - move's words contain the number LIMITS.vx_max ("1.5") and the word "follow"
+#   - move's words contain the number LIMITS.vx_max ("0.3") and the word "follow"
 #     (from PREPARES_MOVE). Passes: f"... up to {LIMITS.vx_max} m/s" + PREPARES_MOVE
+#   - move's words say Pupper can't run (says "run"), so Gemini tells a person
+#     who asks for a run that it can only walk
 #   - the move examples below send exactly those speeds
-#   - move("right", run=True) says it walked: the reply says "walk".
-#     Passes: "Sideways never runs; walking instead. move vx=0 vy=-0.4 ... queued"
-#     Fails:  "move vx=0 vy=-0.4 ... queued" (Gemini then tells them it's running)
 #   - a move check_move refuses comes back as a failure with check_move's reason
 #   Test: python3 lab/test.py todo3  (turn is checked first, on its own)
 # ========== TODO 3: YOUR CODE HERE ==========
@@ -176,53 +173,39 @@ async def turn_tool(robot: Robot, direction: str, angle: float = 90.0) -> Result
 
 @tool(
     "move",
-    "Walk or run Pupper in a straight line: forward, backward, or sideways "
-    "(left/right). Use it for 'walk forward', 'back up', 'step left', 'run'. "
-    "Walking defaults to 0.4 m/s for 1.5 s (about 0.6 m). Running is forward or "
-    f"backward only, at least {RUN_MIN_SPEED} m/s (default {RUN_DEFAULT_SPEED} m/s). "
-    "Sideways never runs: it walks instead. Limits: forward/backward speed up to "
+    "Walk Pupper in a straight line: forward, backward, or sideways "
+    "(left/right). Use it for 'walk forward', 'back up', 'step left'. "
+    f"Walking defaults to {SPEEDS.walk} m/s for 1.5 s (about {SPEEDS.walk * 1.5:.2f} m). "
+    f"Pupper can't run: its walking policy tops out at {LIMITS.vx_max} m/s, so a run "
+    "is a walk at that speed at most. Limits: forward/backward speed up to "
     f"{LIMITS.vx_max} m/s, sideways up to {LIMITS.vy_max} m/s, duration up to "
     f"{LIMITS.duration_max} s, and one move goes at most {LIMITS.distance_max} m "
     "(speed x duration). To cover a distance, pick duration = distance / speed: "
-    "'walk 2 m' at 0.4 m/s means duration 5. To turn, use turn or arc instead."
+    f"'walk 2 m' at {SPEEDS.walk} m/s means duration {2 / SPEEDS.walk:g}. To turn, use turn or arc instead."
     + PREPARES_MOVE,
     direction=Param("string", "Direction of travel: 'forward', 'backward', 'left' or 'right'.", enum=["forward", "backward", "left", "right"]),
-    run=Param("boolean", "True to run (forward/backward only; ignored for sideways)."
-    f"Default false (walk). Running speed is at least {RUN_MIN_SPEED} m/s.", required=False),
     speed=Param("number", "Speed in m/s, always positive (direction is set by 'direction'). "
         f"Forward/backward at most {LIMITS.vx_max}, sideways at most {LIMITS.vy_max}. "
-        f"Default 0.4 walking, {RUN_DEFAULT_SPEED} running. Example: 'slowly' = 0.2.", required=False),
+        f"Default {SPEEDS.walk}. Example: 'slowly' = 0.2.", required=False),
     duration=Param("number", f"How long to move, in seconds, more than 0 and at most {LIMITS.duration_max}. "
-        "Default 1.5. Example: 'walk 2 m' at the default speed = 5.", required=False),
+        f"Default 1.5. Example: 'walk 2 m' at the default speed = {2 / SPEEDS.walk:g}.", required=False),
 )
 async def move_tool(
     robot: Robot,
     direction: str,
-    run: bool = False,
     speed: float | None = None,
     duration: float = 1.5,
 ) -> Result:
-    # Gemini may leave out run, speed and duration (then they have the defaults above:
+    # Gemini may leave out speed and duration (then they have the defaults above:
     # speed is None when Gemini gave none). Work out ONE speed, then split it into vx and vy.
-    # 1. The speed:
-    #    - running (run is True AND the direction is forward or backward): at least
-    #      RUN_MIN_SPEED; if Gemini gave no speed, RUN_DEFAULT_SPEED.
-    #      (max(a, b) is the bigger of two numbers: max(0.6, RUN_MIN_SPEED) is 1.0.)
-    #    - otherwise (walking, or any sideways move): speed, or robot.speeds().walk if
-    #      Gemini gave none (0.4 m/s walking; a walking trick has its own).
+    # 1. The speed: speed, or robot.speeds().walk if Gemini gave none (0.25 m/s
+    #    walking; a walking trick has its own).
     # 2. Split it by direction (the robot's convention: +x forward, +y LEFT):
     #        forward: vx = +speed, vy = 0      backward: vx = -speed, vy = 0
     #        left:    vx = 0, vy = +speed      right:    vx = 0, vy = -speed
-    # 3. If Gemini asked to run sideways, you walk instead: say so, or Gemini will
-    #    tell the person it's running. Start the reply with a note:
-    #      note = "Sideways never runs; walking instead." (or "" otherwise)
-    #      return with_note(note, await walk(robot, vx, vy, 0.0, duration))
-    # Examples: move("forward") -> vx 0.4 | move("backward", run=True) -> vx -1.2 |
-    #   move("forward", run=True, speed=0.6) -> vx 1.0 | move("right", run=True) -> vy -0.4
-    sideways = direction in ("left", "right")
-    if run and not sideways:
-        speed = RUN_DEFAULT_SPEED if speed is None else max(speed, RUN_MIN_SPEED)
-    elif speed is None:
+    # Examples: move("forward") -> vx 0.25 | move("backward", speed=0.3) -> vx -0.3 |
+    #   move("left", speed=0.3) -> vy 0.3
+    if speed is None:
         speed = robot.speeds().walk
 
     if direction == "forward":
@@ -234,8 +217,7 @@ async def move_tool(
     else:  # right
         vx, vy = 0.0, -speed
 
-    note = "Sideways never runs; walking instead. " if run and sideways else ""
-    return with_note(note, await walk(robot, vx, vy, 0.0, duration))
+    return await walk(robot, vx, vy, 0.0, duration)
 # ====================================
 
 
@@ -257,7 +239,7 @@ async def move_tool(
 #   The math: around a circle of radius r (m) at speed v (m/s),
 #     wz_deg = math.degrees(v / r)   (+ to the left, - to the right)
 #     seconds = abs(angle) / abs(wz_deg)
-#     e.g. 90 deg at 0.4 m/s around r = 0.5 m: wz = 45.8 deg/s for 1.96 s (0.79 m)
+#     e.g. 90 deg at 0.25 m/s around r = 0.5 m: wz = 28.6 deg/s for 3.14 s (0.79 m)
 #   Put the real limits in the words: the robot turns at most LIMITS.wz_max deg/s,
 #   so at speed v the radius must be at least v / math.radians(LIMITS.wz_max); one
 #   arc goes at most LIMITS.distance_max m. Add PREPARES_MOVE.
@@ -266,18 +248,18 @@ async def move_tool(
 #   - its words contain LIMITS.distance_max ("7.0") and "follow" (from PREPARES_MOVE).
 #     Passes: f"... One arc goes at most {LIMITS.distance_max} m." + PREPARES_MOVE
 #     Fails:  "Walk in a curve." (Gemini then asks for circles the robot refuses)
-#   - arc("left", angle=90, radius=0.5) sends vx = +0.4, vy = 0 and wz = +45.8 deg/s,
+#   - arc("left", angle=90, radius=0.5) sends vx = +0.25, vy = 0 and wz = +28.6 deg/s,
 #     and turns about 90 deg; arc("right", ...) sends a negative wz, still forward
-#   - arc("left", speed=0.6, radius=1.0) sends vx = 0.6 and wz = +34.4 deg/s
+#   - arc("left", speed=0.3, radius=1.0) sends vx = 0.3 and wz = +17.2 deg/s
 #   - arc("left", angle=90, radius=0) turns in place, left, about 90 deg, and the
 #     reply says "place".
 #     Passes: "Radius 0: turned in place (a sharp corner). move vx=0 ... queued"
 #     Fails:  a crash (division by zero), or a refusal
 #   - arc("left", radius=-1) is a failure that says "radius", and sends nothing
-#   - arc("left", radius=0.1) is too tight (229 deg/s): a failure that says "radius"
-#     and gives the smallest radius that works at that speed (0.2-0.3 m at 0.4 m/s).
-#     Passes: "too tight: at 0.4 m/s the radius must be at least 0.25 m"
-#     Fails:  check_move's "too fast: ... |wz|<=114.0 deg/s" (Gemini can't tell the
+#   - arc("left", radius=0.1) is too tight (143 deg/s): a failure that says "radius"
+#     and gives the smallest radius that works at that speed (0.2-0.3 m at 0.25 m/s).
+#     Passes: "too tight: at 0.25 m/s the radius must be at least 0.26 m"
+#     Fails:  check_move's "too fast: ... |wz|<=57.0 deg/s" (Gemini can't tell the
 #             radius is the problem, and sends the same arc again), or a success
 #             that quietly turned slower
 #   Test: python3 lab/test.py todo4
@@ -286,7 +268,8 @@ async def move_tool(
     "arc",
     "Walk forward while turning along part of a circle ('go in a circle', 'curve left'). "
     f"At speed v m/s the radius must be at least v / {math.radians(LIMITS.wz_max):.2f} m "
-    "(about 0.2 m at a walk, 0.6 m at a run). "
+    f"(about {SPEEDS.walk / math.radians(LIMITS.wz_max):.2f} m at the default {SPEEDS.walk} m/s, "
+    f"{LIMITS.vx_max / math.radians(LIMITS.wz_max):.2f} m at the top {LIMITS.vx_max} m/s). "
     f"One arc goes at most {LIMITS.distance_max} m. "
     "Radius 0 turns in place (a sharp corner). "
     "Do not use for shapes with straight sides and sharp corners (a square, a star); "
@@ -296,7 +279,8 @@ async def move_tool(
                 "Full circle = 360, half = 180, quarter = 90."),
     radius=Param("number", "Circle radius in metres, 0 or more. Default 0.5. "
                  "0 is a sharp corner (turns in place).", required=False),
-    speed=Param("number", "Forward speed in m/s, more than 0. Default 0.4.", required=False),
+    speed=Param("number", f"Forward speed in m/s, more than 0 and at most {LIMITS.vx_max}. "
+                f"Default {SPEEDS.walk}.", required=False),
 )
 async def arc_tool(
     robot: Robot,

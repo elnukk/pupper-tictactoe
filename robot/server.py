@@ -145,7 +145,11 @@ def system_prompt() -> str:
 @app.get("/tools")
 def tool_list():
     """What Gemini is told: the system prompt and the tool declarations."""
-    return {"prompt": system_prompt(), "tools": gemini_tools.declarations(T())}
+    prompt = system_prompt()
+    game_now = getattr(behaviors, "game_now", None)  # a game going (the app reconnected mid-game): say where it is
+    if game_now is not None and not game_now().startswith("No game"):
+        prompt += f"\n\n# The game right now\nA tic-tac-toe game is going: carry on with it. {game_now()}"
+    return {"prompt": prompt, "tools": gemini_tools.declarations(T())}
 
 
 @app.post("/tools/{name}")
@@ -255,6 +259,7 @@ def limits():
 class StampCell(BaseModel):
     cell: int = Field(..., ge=1, le=9, description="1-9, from Pupper's side")
     hold: bool = Field(False, description="stand still over the cell before crouching until /board/continue")
+    back_cm: float | None = Field(None, description="afterwards back off only this far (off the X), not all the way")
 
 
 class BoardPose(BaseModel):
@@ -271,7 +276,7 @@ async def board_pose():
 
 @app.post("/board/stamp")
 async def board_stamp(req: StampCell):
-    return (await behaviors.stamp_test_start(T(), req.cell - 1, req.hold)).as_dict()
+    return (await behaviors.stamp_test_start(T(), req.cell - 1, req.hold, req.back_cm)).as_dict()
 
 
 class Nudge(BaseModel):

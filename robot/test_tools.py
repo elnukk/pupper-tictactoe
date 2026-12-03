@@ -452,17 +452,17 @@ async def todo1() -> None:
 # ----------------------------------------------------------------------------- Part 2
 async def todo2() -> None:
     print("TODO 2: check_move refuses what the robot can't or shouldn't do")
-    probe = check_move(0.4, 0.0, 0.0, 2.0)
+    probe = check_move(0.25, 0.0, 0.0, 2.0)
     if unwritten(probe):
         skip("TODO 2 (check_move) is not written yet")
         return
     L = LIMITS
     fine = [
-        ("walk forward 0.4 m/s for 2 s", (0.4, 0.0, 0.0, 2.0)),
-        ("walk backward 0.4 m/s for 2 s", (-0.4, 0.0, 0.0, 2.0)),
+        ("walk forward 0.25 m/s for 2 s", (0.25, 0.0, 0.0, 2.0)),
+        ("walk backward 0.25 m/s for 2 s", (-0.25, 0.0, 0.0, 2.0)),
         ("sidestep 0.3 m/s", (0.0, 0.3, 0.0, 2.0)),
-        ("turn in place 60 deg/s", (0.0, 0.0, 60.0, 1.5)),
-        ("run 1.2 m/s for 4 s (4.8 m)", (1.2, 0.0, 0.0, 4.0)),
+        ("turn in place 45 deg/s", (0.0, 0.0, 45.0, 1.5)),
+        ("a long walk: 0.3 m/s for 20 s (6 m)", (0.3, 0.0, 0.0, 20.0)),
         ("the fastest allowed forward speed", (L.vx_max, 0.0, 0.0, 1.0)),
     ]
     for name, args in fine:
@@ -475,10 +475,11 @@ async def todo2() -> None:
         ("sideways faster than vy_max", (0.0, L.vy_max + 0.3, 0.0, 1.0), str(L.vy_max)),
         ("turning faster than wz_max", (0.0, 0.0, L.wz_max + 50, 1.0), str(L.wz_max)),
         ("too slow to move at all", (0.05, 0.05, 5.0, 2.0), None),
-        ("a zero duration", (0.4, 0.0, 0.0, 0.0), None),
-        ("a negative duration", (0.4, 0.0, 0.0, -1.0), None),
-        ("longer than duration_max", (0.4, 0.0, 0.0, L.duration_max + 1), str(L.duration_max)),
-        ("farther than distance_max in one move", (1.5, 0.0, 0.0, 6.0), str(L.distance_max)),
+        ("a zero duration", (0.25, 0.0, 0.0, 0.0), None),
+        ("a negative duration", (0.25, 0.0, 0.0, -1.0), None),
+        ("longer than duration_max", (0.25, 0.0, 0.0, L.duration_max + 1), str(L.duration_max)),
+        # Diagonally at the top speeds (0.42 m/s) for 20 s: 8.5 m, each speed and the duration allowed.
+        ("farther than distance_max in one move", (L.vx_max, L.vy_max, 0.0, L.duration_max), str(L.distance_max)),
     ]
     for name, args, limit in bad:
         got = check_move(*args)
@@ -501,14 +502,15 @@ async def provided_walk() -> None:
             skip(f"{unwritten(res)} is not written yet")
             return
         check("an impossible speed comes back as a failure", res.ok is False, f"got {res}")
-        check("... and Gemini hears your check_move reason, limit included (1.5)", "1.5" in res.message,
-              f"got {res.message!r}", passes='"too fast: limits are |vx|<=1.5 m/s, ..." (fix it in check_move: TODO 2)')
+        check(f"... and Gemini hears your check_move reason, limit included ({LIMITS.vx_max})",
+              str(LIMITS.vx_max) in res.message, f"got {res.message!r}",
+              passes=f'"too fast: limits are |vx|<={LIMITS.vx_max} m/s, ..." (fix it in check_move: TODO 2)')
         check("... and nothing was queued or published",
               rig.ts.commands.empty() and not rig.robot.twists(), f"published {len(rig.robot.twists())} commands")
 
         rig.robot.controllers[LOCOMOTION_CONTROLLER] = "inactive"  # lying down
         start = len(rig.records)
-        res = await behaviors.walk(rig.ts, 0.4, 0.0, 0.0, 2.0)
+        res = await behaviors.walk(rig.ts, 0.25, 0.0, 0.0, 2.0)
         check("a good move is accepted right away (queued)", res.ok is True and "queued" in res.message, f"got {res}")
         if not await rig.settle():
             check("the queue finishes", False, "the move never ended")
@@ -518,7 +520,7 @@ async def provided_walk() -> None:
         check("the locomotion policy took the legs", LOCOMOTION_CONTROLLER in rig.robot.active())
         twists = rig.robot.twists()
         moving = [m for _, m in twists if abs(m.linear.x) > 1e-6]
-        check("it sent the forward speed", bool(moving) and all(abs(m.linear.x - 0.4) < 1e-6 for m in moving),
+        check("it sent the forward speed", bool(moving) and all(abs(m.linear.x - 0.25) < 1e-6 for m in moving),
               f"forward speeds sent: {sorted({round(m.linear.x, 3) for m in moving})}")
         if twists:
             span = twists[-1][0] - twists[0][0]
@@ -533,16 +535,16 @@ async def provided_walk() -> None:
         check("the outcome (in the debug log) says what it did", any("moved" in o for o in rig.outcomes(start)),
               f"log: {rig.outcomes(start)}")
         rig.robot.published.clear()
-        await behaviors.walk(rig.ts, 0.0, 0.0, 60.0, 1.0)
+        await behaviors.walk(rig.ts, 0.0, 0.0, 45.0, 1.0)
         await rig.settle()
         turns = [m for _, m in rig.robot.twists() if abs(m.angular.z) > 1e-6]
-        check("a turn sends its turn rate in rad/s", bool(turns) and abs(turns[0].angular.z - 60 / 57.2958) < 1e-3,
+        check("a turn sends its turn rate in rad/s", bool(turns) and abs(turns[0].angular.z - 45 / 57.2958) < 1e-3,
               f"turn rates sent: {sorted({round(m.angular.z, 3) for m in turns})}")
 
         # Falling over in the middle of a walk.
         rig.robot.published.clear()
         start = len(rig.records)
-        await behaviors.walk(rig.ts, 0.4, 0.0, 0.0, 4.0)
+        await behaviors.walk(rig.ts, 0.25, 0.0, 0.0, 4.0)
         t0 = rig.clock.now
         while rig.clock.now < t0 + 1.0:
             await _real_sleep(0)
@@ -554,7 +556,7 @@ async def provided_walk() -> None:
         check("... ends on a zero command", bool(twists) and abs(twists[-1][1].linear.x) < 1e-9)
         check("... and the outcome says it fell", any("fell" in o for o in rig.outcomes(start)),
               f"log: {rig.outcomes(start)}")
-        res = await behaviors.walk(rig.ts, 0.4, 0.0, 0.0, 1.0)
+        res = await behaviors.walk(rig.ts, 0.25, 0.0, 0.0, 1.0)
         check("a walk asked for while fallen is refused right away, saying so",
               not res.ok and "fell" in res.message, f"got {res}")
     finally:
@@ -577,7 +579,7 @@ async def todo3() -> None:
               f"result {res}; turn rates sent: {sorted({round(m.angular.z, 2) for _, m in twists})}",
               passes="walk(robot, 0.0, 0.0, +TURN_SPEED, ...) for left (fails: -TURN_SPEED)")
         check("... by about the angle asked for (90 deg)", 70 <= math.degrees(yaw) <= 110,
-              f"turned about {math.degrees(yaw):.0f} deg", passes="seconds = abs(angle) / TURN_SPEED: 90 deg -> 1.5 s")
+              f"turned about {math.degrees(yaw):.0f} deg", passes="seconds = abs(angle) / TURN_SPEED: 90 deg -> 2 s")
         check("... in place (no forward or sideways speed)",
               all(abs(m.linear.x) + abs(m.linear.y) < 1e-9 for _, m in twists), passes="vx = vy = 0.0")
         rig.robot.published.clear()
@@ -590,9 +592,11 @@ async def todo3() -> None:
         if described(rig, ["move"], "TODO 3 (move)"):
             text = json.dumps({d["name"]: d for d in tools.declarations(rig.ts)}["move"])
             check(f"move's words give the real speed limit (LIMITS.vx_max, {LIMITS.vx_max})", str(LIMITS.vx_max) in text,
-                  passes='f"... running {RUN_MIN_SPEED}-{LIMITS.vx_max} m/s ..." (fails: "fast", or a typed-in 1.5)')
+                  passes=f'f"... up to {{LIMITS.vx_max}} m/s ..." (fails: "fast", or a typed-in {LIMITS.vx_max})')
+            check('... and say that Pupper can\'t run (says "run")', "run" in text.lower(),
+                  passes='"Pupper can\'t run: ..." (fails: saying nothing, so Gemini promises a run)')
             check('... and say that it ends follow mode (says "follow")', "follow" in text.lower(),
-                  passes='"Walk or run ..." + PREPARES_MOVE (fails: leaving PREPARES_MOVE out)')
+                  passes='"Walk Pupper ..." + PREPARES_MOVE (fails: leaving PREPARES_MOVE out)')
         rig.robot.published.clear()
         res = await rig.call("move", direction="forward", duration=1.0)
         if unwritten(res):
@@ -605,9 +609,9 @@ async def todo3() -> None:
             return res, walk_twists(rig)
 
         res, ts = await sent(direction="forward")
-        check('move("forward") walks forward at the default 0.4 m/s',
-              bool(ts) and all(abs(m.linear.x - 0.4) < 1e-6 and abs(m.linear.y) < 1e-9 for m in ts),
-              f"result {res}; sent vx {sorted({round(m.linear.x, 2) for m in ts})}", passes="vx = 0.4, vy = 0")
+        check('move("forward") walks forward at the default 0.25 m/s',
+              bool(ts) and all(abs(m.linear.x - 0.25) < 1e-6 and abs(m.linear.y) < 1e-9 for m in ts),
+              f"result {res}; sent vx {sorted({round(m.linear.x, 2) for m in ts})}", passes="vx = 0.25, vy = 0")
         res, ts = await sent(direction="backward", speed=0.3)
         check('move("backward", speed=0.3) sends vx = -0.3', bool(ts) and all(abs(m.linear.x + 0.3) < 1e-6 for m in ts),
               f"sent vx {sorted({round(m.linear.x, 2) for m in ts})}", passes="vx = -speed (fails: +0.3)")
@@ -615,20 +619,10 @@ async def todo3() -> None:
         check('move("left", speed=0.3) sends vy = +0.3 (the robot\'s left is +y)',
               bool(ts) and all(abs(m.linear.y - 0.3) < 1e-6 and abs(m.linear.x) < 1e-9 for m in ts),
               f"sent vy {sorted({round(m.linear.y, 2) for m in ts})}", passes="vy = +speed, vx = 0 (fails: vy = -0.3)")
-        res, ts = await sent(direction="backward", run=True)
-        check('move("backward", run=True) runs at RUN_DEFAULT_SPEED (vx = -1.2)',
-              bool(ts) and all(abs(m.linear.x + 1.2) < 1e-6 for m in ts), f"sent vx {sorted({round(m.linear.x, 2) for m in ts})}",
-              passes="vx = -1.2 (fails: -0.4, the walking default)")
-        res, ts = await sent(direction="forward", run=True, speed=0.6)
-        check('move("forward", run=True, speed=0.6) still runs: at least 1.0 m/s',
-              bool(ts) and min(m.linear.x for m in ts) >= 1.0 - 1e-9, f"sent vx {sorted({round(m.linear.x, 2) for m in ts})}",
-              passes="vx = max(0.6, RUN_MIN_SPEED) = 1.0 (fails: 0.6)")
-        res, ts = await sent(direction="right", run=True)
-        check('move("right", run=True) sidesteps at walking speed (vy = -0.4): sideways never runs',
-              bool(ts) and all(abs(m.linear.y + 0.4) < 1e-6 for m in ts), f"result {res}; sent vy {sorted({round(m.linear.y, 2) for m in ts})}",
-              passes="vy = -0.4 (fails: -1.2, running sideways)")
-        check('... and says so: the reply says "walk"', res.ok and "walk" in res.message.lower(), f"got {res}",
-              passes='"Sideways never runs; walking instead. move ... queued" (fails: just "move ... queued")')
+        res, ts = await sent(direction="right")
+        check('move("right") sidesteps right at the default 0.25 m/s (vy = -0.25)',
+              bool(ts) and all(abs(m.linear.y + 0.25) < 1e-6 and abs(m.linear.x) < 1e-9 for m in ts),
+              f"result {res}; sent vy {sorted({round(m.linear.y, 2) for m in ts})}", passes="vy = -speed (fails: +0.25)")
         res = await rig.call("move", direction="forward", speed=1.5, duration=10.0)
         check("a move the robot refuses comes back as a failure with the reason",
               res.ok is False and "m" in res.message, f"got {res}",
@@ -658,18 +652,18 @@ async def todo4() -> None:
 
         twists = rig.robot.twists()
         moving = walk_twists(rig)
-        wz = 45.84  # math.degrees(0.4 / 0.5)
-        check('arc("left", angle=90, radius=0.5) goes forward at the default 0.4 m/s and turns left',
-              bool(moving) and all(abs(m.linear.x - 0.4) < 1e-6 and abs(m.linear.y) < 1e-9 for m in moving)
+        wz = 28.65  # math.degrees(0.25 / 0.5)
+        check('arc("left", angle=90, radius=0.5) goes forward at the default 0.25 m/s and turns left',
+              bool(moving) and all(abs(m.linear.x - 0.25) < 1e-6 and abs(m.linear.y) < 1e-9 for m in moving)
               and all(m.angular.z > 0 for m in moving),
               f"result {res}; sent vx {sorted({round(m.linear.x, 2) for m in moving})},"
               f" wz {sorted({round(math.degrees(m.angular.z), 1) for m in moving})} deg/s",
-              passes="walk(robot, 0.4, 0.0, +45.8, ...) (fails: vx = 0, a turn in place)")
+              passes="walk(robot, 0.25, 0.0, +28.6, ...) (fails: vx = 0, a turn in place)")
         check(f"... at wz = speed / radius = {wz:.1f} deg/s", bool(moving) and all(abs(math.degrees(m.angular.z) - wz) < 0.5 for m in moving),
               f"sent wz {sorted({round(math.degrees(m.angular.z), 1) for m in moving})} deg/s",
-              passes="wz_deg = math.degrees(speed / radius) (fails: speed / radius = 0.8, which is rad/s)")
+              passes="wz_deg = math.degrees(speed / radius) (fails: speed / radius = 0.5, which is rad/s)")
         check("... for about 90 deg of the circle", 70 <= swept(twists) <= 110, f"turned about {swept(twists):.0f} deg",
-              passes="seconds = abs(angle) / abs(wz_deg) = 1.96 s")
+              passes="seconds = abs(angle) / abs(wz_deg) = 3.14 s")
         rig.robot.published.clear()
         res = await rig.call("arc", direction="right", angle=90, radius=0.5)
         moving = walk_twists(rig)
@@ -677,15 +671,15 @@ async def todo4() -> None:
               bool(moving) and all(m.angular.z < 0 and m.linear.x > 0 for m in moving),
               f"result {res}; sent vx {sorted({round(m.linear.x, 2) for m in moving})},"
               f" wz {sorted({round(math.degrees(m.angular.z), 1) for m in moving})}",
-              passes="wz_deg = -45.8, vx = +0.4 (fails: vx = -0.4, which backs up)")
+              passes="wz_deg = -28.6, vx = +0.25 (fails: vx = -0.25, which backs up)")
         rig.robot.published.clear()
-        res = await rig.call("arc", direction="left", angle=90, speed=0.6, radius=1.0)
+        res = await rig.call("arc", direction="left", angle=90, speed=0.3, radius=1.0)
         moving = walk_twists(rig)
-        check('arc("left", speed=0.6, radius=1.0) sends vx = 0.6, wz = +34.4 deg/s',
-              bool(moving) and all(abs(m.linear.x - 0.6) < 1e-6 and abs(math.degrees(m.angular.z) - 34.38) < 0.5 for m in moving),
+        check('arc("left", speed=0.3, radius=1.0) sends vx = 0.3, wz = +17.2 deg/s',
+              bool(moving) and all(abs(m.linear.x - 0.3) < 1e-6 and abs(math.degrees(m.angular.z) - 17.19) < 0.5 for m in moving),
               f"result {res}; sent vx {sorted({round(m.linear.x, 2) for m in moving})},"
               f" wz {sorted({round(math.degrees(m.angular.z), 1) for m in moving})}",
-              passes="vx = speed, wz_deg = math.degrees(0.6 / 1.0)")
+              passes="vx = speed, wz_deg = math.degrees(0.3 / 1.0)")
         rig.robot.published.clear()
         res = await rig.call("arc", direction="left", angle=90, radius=0)
         twists = rig.robot.twists()
@@ -704,11 +698,11 @@ async def todo4() -> None:
         rig.robot.published.clear()
         res = await rig.call("arc", direction="left", angle=90, radius=0.1)
         nums = [float(x) for x in re.findall(r"\d+\.\d+|\d+", res.message)] if not res.ok else []
-        check('a too-tight arc (radius 0.1 m at 0.4 m/s) fails, says "radius", and gives the smallest radius (0.2-0.3 m)',
+        check('a too-tight arc (radius 0.1 m at 0.25 m/s) fails, says "radius", and gives the smallest radius (0.2-0.3 m)',
               res.ok is False and "radius" in res.message.lower() and any(0.2 <= n <= 0.3 for n in nums) and not walk_twists(rig),
               f"got {res}",
-              passes='"too tight: at 0.4 m/s the radius must be at least 0.25 m" (fails: check_move\'s'
-                     ' "too fast: ... |wz|<=114.0": Gemini can\'t tell the radius is the problem)')
+              passes='"too tight: at 0.25 m/s the radius must be at least 0.26 m" (fails: check_move\'s'
+                     f' "too fast: ... |wz|<={LIMITS.wz_max}": Gemini can\'t tell the radius is the problem)')
     finally:
         rig.close()
 
@@ -741,13 +735,13 @@ async def todo5() -> None:
         await rig.settle()
         await rig.ts.set_following(True)
         await rig.settle()
-        res = await behaviors.walk(rig.ts, 0.4, 0.0, 0.0, 1.0)
+        res = await behaviors.walk(rig.ts, 0.25, 0.0, 0.0, 1.0)
         if unwritten(res):
             print(f"  --   (skipping the walking case: {unwritten(res)} is not written yet)")
         else:
             check("walking ends follow mode", not rig.ts.following and not rig.robot.follower_on)
             check('... and says so (says "follow")', "follow" in res.message.lower(), f"result was {res.message!r}",
-                  passes='"Stopped following the person first. move vx=0.4 ... queued; ..."')
+                  passes='"Stopped following the person first. move vx=0.25 ... queued; ..."')
         await rig.settle()
         res = await behaviors.stand_up(rig.ts)
         check("with follow mode off, results don't mention following", "follow" not in res.message.lower(),

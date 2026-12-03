@@ -4,6 +4,13 @@ import { createPcmBlob, decodeAudioData, blobToBase64 } from './audioUtils';
 import { AppConfig, LogEntry } from '../types';
 import RobotBridge from './robotBridge';
 
+// A game tool's reply that says to call the next tool, or to speak, now: remind Gemini once if it hasn't.
+const CALL_WATCH_MIN_MS = 4000;  // a call it should make: not before this long after the reply ...
+const CALL_QUIET_MS = 3000;  // ... and only once it has been this long without speaking
+const WATCH_MAX_MS = 30000;  // (still talking after this long: it's chatting with the person; leave it)
+const LINE_WATCH_MS = 7000;  // a line it should say: no speech this long after the reply
+
+
 /**
  * Gemini's tools and system prompt come from the robot (GET /tools): they are
  * written in Python, in lab/ (lab/prompt.md, and the @tool functions). Every tool call is
@@ -42,6 +49,13 @@ export class GeminiLiveService {
   private queuedSources: AudioBufferSourceNode[] = [];
   private connected = false;
   private config: AppConfig;
+  // Tool calls Gemini cancelled (the person talked while a slow robot tool ran). Gemini ignores a cancelled
+  // call's reply, so it's either carried by Gemini's repeat of the call (the robot answers a repeat with
+  // the first call's reply) or, with no repeat, passed on as a note so Gemini still hears how it went.
+  private cancelledCalls = new Set<string>();
+  private callSeq = 0;
+  private lastCallOf = new Map<string, number>();
+  private lastSpokeAt = 0;  // when Gemini last sent speech (audio or text), ms
 
   public robotBridge: RobotBridge;
 
@@ -419,6 +433,7 @@ export class GeminiLiveService {
   private async handleMessage(message: LiveServerMessage) {
     // Check for native audio output
     const audioData = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
+    if (audioData) this.lastSpokeAt = Date.now();
     if (audioData && this.audioContext && this.analyser) {
       await this.playAudioBase64(audioData);
     }
@@ -426,11 +441,23 @@ export class GeminiLiveService {
     // Check for text output (useful for ER2 streaming / text models)
     const textPart = message.serverContent?.modelTurn?.parts?.find((p: any) => p.text)?.text;
     if (textPart) {
+      this.lastSpokeAt = Date.now();
       this.log('model', `Text: ${textPart}`);
     }
 
+    const cancelledIds = message.toolCallCancellation?.ids ?? [];
+    if (cancelledIds.length) {
+      cancelledIds.forEach(id => this.cancelledCalls.add(id));
+      this.log('info', `Gemini cancelled tool call(s) ${cancelledIds.join(', ')} (the robot keeps going)`);
+    }
+
     if (message.toolCall) {
-      for (const fc of message.toolCall.functionCalls) {
+      // All of one message's replies go back together: sent one at a time, Gemini answered each, and said
+      // the same thing twice when it started a game (new_game and pupper_move in one message, 2026-12-02).
+      const replies: { id?: string; name?: string; result: any }[] = [];
+      for (const fc of message.toolCall.functionCalls ?? []) {
+        const seq = ++this.callSeq;
+        if (fc.name) this.lastCallOf.set(fc.name, seq);
         this.log('function', `Call: ${fc.name}(${JSON.stringify(fc.args)})`);
         let result: any = { success: true };
         
@@ -464,22 +491,41 @@ export class GeminiLiveService {
         }
 
         this.log(result?.success === false ? 'error' : 'function', `Result: ${fc.name} -> ${result?.message ?? JSON.stringify(result)}`);
-        if (this.connected && this.sessionPromise) {
-          this.sessionPromise.then(session => {
-            if (!this.connected) return;
-            try {
-              session.sendToolResponse({
-                functionResponses: {
-                  id: fc.id,
-                  name: fc.name,
-                  response: { result }
-                }
-              });
-            } catch (err) {
-              // Session may have closed between check and send
-            }
-          });
+        if (fc.id && this.cancelledCalls.has(fc.id)) {
+          this.cancelledCalls.delete(fc.id);
+          if (fc.name && this.lastCallOf.get(fc.name) !== seq) {
+            this.log('info', `${fc.name} was cancelled; Gemini's repeat of it gets this reply`);
+          } else if (this.connected && this.sessionPromise) {
+            this.log('info', `${fc.name} was cancelled and not repeated: passing its reply on as a note`);
+            const note = `[A note from Pupper's robot, not something the person said: don't answer it or mention it`
+              + ` out loud.] Your ${fc.name} call was cut off when the person talked, but Pupper carried on and it has`
+              + ` now finished. Its reply: ${JSON.stringify(result)}`;
+            this.sessionPromise.then(session => {
+              if (!this.connected) return;
+              try {
+                session.sendClientContent({ turns: [{ role: 'user', parts: [{ text: note }] }], turnComplete: true });
+              } catch (err) {
+                // Session may have closed between check and send
+              }
+            });
+          }
+          continue;  // (Gemini ignores a reply to a call it cancelled)
         }
+        replies.push({ id: fc.id, name: fc.name, result });
+      }
+      if (replies.length && this.connected && this.sessionPromise) {
+        this.sessionPromise.then(session => {
+          if (!this.connected) return;
+          try {
+            session.sendToolResponse({
+              functionResponses: replies.map(r => ({ id: r.id, name: r.name, response: { result: r.result } })),
+            });
+            const last = replies[replies.length - 1];  // (an earlier reply's next call came in this same message)
+            this.watchGameReply(last.name ?? '', last.result);
+          } catch (err) {
+            // Session may have closed between check and send
+          }
+        });
       }
     }
 
@@ -494,6 +540,60 @@ export class GeminiLiveService {
         window.speechSynthesis.cancel();
       }
     }
+  }
+
+  /**
+   * A game tool's reply tells Gemini to call the next tool now, or to say a line now. It sometimes does
+   * neither (2026-12-02: it ended its turn without calling finish_move, and once stayed quiet after
+   * finish_move's "your turn" line), and the game stalls with Pupper silent. So if, a few seconds on, it
+   * hasn't, remind it once, with the reply again.
+   */
+  private watchGameReply(name: string, result: any) {
+    if (!['new_game', 'pupper_move', 'finish_move'].includes(name)) return;
+    const message: string = typeof result?.message === 'string' ? result.message : '';
+    // A call to make now: not one that waits for the person first ("ask them to draw theirs, then call ...").
+    const wantsCall = /call (finish_move|pupper_move)/i.test(message)
+      && !/(?<!never )\bask (the person|them)\b|help fix|when they|if you were/i.test(message);
+    const wantsLine = /Say now|Celebrate|stalemate|Offer a rematch/i.test(message);
+    if (!wantsCall && !wantsLine) return;
+    const sentAt = Date.now();
+    const seqAt = this.callSeq;
+    const check = () => {
+      if (!this.connected || !this.sessionPromise) return;
+      const now = Date.now();
+      let missing = '';
+      if (wantsCall) {
+        // Its line first, then the call: remind it only once it has gone quiet without calling (Gemini doesn't
+        // talk while a call runs, so a reminder mid-line would cut it off).
+        if (this.callSeq !== seqAt) return;
+        const quiet = now - Math.max(sentAt, this.lastSpokeAt);
+        if (now - sentAt < CALL_WATCH_MIN_MS || quiet < CALL_QUIET_MS) {
+          if (now - sentAt < WATCH_MAX_MS) window.setTimeout(check, 500);
+          return;
+        }
+        missing = 'make the tool call it names';
+      } else {
+        if (this.lastSpokeAt >= sentAt) return;
+        if (now - sentAt < LINE_WATCH_MS) {
+          window.setTimeout(check, 500);
+          return;
+        }
+        missing = 'say its line out loud';
+      }
+      this.log('info', `Gemini hasn't acted on ${name}'s reply after ${Math.round((now - sentAt) / 1000)} s: reminding it to ${missing}`);
+      const note = `[A note from Pupper's robot, not something the person said: don't answer it or mention it out`
+        + ` loud.] You haven't done what your ${name} reply said yet: ${missing} now, talking only about the game.`
+        + ` The reply: ${message}`;
+      this.sessionPromise.then(session => {
+        if (!this.connected) return;
+        try {
+          session.sendClientContent({ turns: [{ role: 'user', parts: [{ text: note }] }], turnComplete: true });
+        } catch (err) {
+          // Session may have closed between check and send
+        }
+      });
+    };
+    window.setTimeout(check, 1000);
   }
 
   /**

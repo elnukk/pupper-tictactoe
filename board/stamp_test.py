@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Stamp cells one after another, walking back to the start between them, and note where
-each stamp touched: how precisely Pupper places its stamp.
+"""Stamp cells one after another and note where each stamp touched: how precisely Pupper
+places its stamp.
 
     robot/start.sh --kiosk                            # first: the robot stack and server running
     python3 board/stamp_test.py                       # cells 1 4 9 3 5
     python3 board/stamp_test.py --cells 1 9 --rounds 3
-    python3 board/stamp_test.py --no-hold             # crouch straight away, as in a game
+    python3 board/stamp_test.py --hold                # stay crouched (or over the cell) until Enter
+    python3 board/stamp_test.py --walk-home           # walk back to the start itself after each stamp
     python3 board/trips.py --steps                    # afterwards: every look and move of the last trip
+
+After each stamp Pupper backs off just off the X (BACK_CM), asks where it landed and saves
+that at once; then you put it back at the start by hand (quicker than its walk back).
 
 Stand Pupper at its home spot first: the board's near edge 15-20 cm in front of its face,
 square to it, "Pupper's side" towards it. The script records that spot. For each cell, it
@@ -43,6 +47,7 @@ from layout import Layout  # noqa: E402
 from trips import LOG, load  # noqa: E402
 
 SERVER = "http://localhost:8000"
+BACK_CM = 12.0  # after a stamp, back off this far: off the X, so it can be seen and measured
 STAMP_TIMEOUT_S = 240.0  # a trip (not counting the hold) is over by then
 HOME_TIMEOUT_S = 90.0
 HOW = ("    cm SHORT (towards Pupper's side; past the middle: negative), then cm to Pupper's RIGHT (left: negative)\n"
@@ -197,14 +202,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cells", type=int, nargs="+", default=[1, 4, 9, 3, 5], help="cells to stamp, 1-9, in order")
     ap.add_argument("--rounds", type=int, default=1, help="repeat the list this many times")
-    ap.add_argument("--no-hold", action="store_true", help="crouch straight away (with ink, or watching the touch)")
+    ap.add_argument("--hold", action="store_true", help="stay crouched (or over the cell) until Enter, to look under it")
+    ap.add_argument("--no-hold", action="store_true", help=argparse.SUPPRESS)  # (the default now)
+    ap.add_argument("--walk-home", action="store_true", help="after each stamp, Pupper walks back to the start itself")
     ap.add_argument("--scale", type=float, default=1.4, help="the board's make_board.py --scale (A3: 1.4)")
     args = ap.parse_args()
     if any(not 1 <= c <= 9 for c in args.cells):
         print("cells are 1 to 9")
         return 1
     cell_cm = Layout(scale=args.scale).cell
-    hold = not args.no_hold
+    hold = args.hold and not args.no_hold
 
     try:
         http("/board/test_status")
@@ -240,7 +247,7 @@ def main() -> int:
     try:
         for n, cell in enumerate(plan, 1):
             print(f"\n[{n}/{len(plan)}] stamping cell {cell}")
-            res = http("/board/stamp", {"cell": cell, "hold": hold})
+            res = http("/board/stamp", {"cell": cell, "hold": hold, "back_cm": None if args.walk_home else BACK_CM})
             if not res["success"]:
                 print(f"  refused: {res['message']}")
                 return 1
@@ -277,13 +284,18 @@ def main() -> int:
                     print(f"  (the USB camera, crouched: the crouch took Pupper back {touch[-1]['crouch_shift']:.1f} cm;"
                           f" crouch_shift_cm is {trip.get('crouch_shift_cm')})")
                 if not measured and job.get("crouched"):
-                    got = ask_where("  Where did the stamp's middle touch, from the cell's middle?\n" + HOW + "  > ")
+                    got = ask_where("  Where did the stamp's middle land, from the cell's middle?\n" + HOW + "  > ")
                     if got:
                         measured.update(got, by="eye", when="touch")
                 if measured:
                     measured["in_cell"] = in_cell(measured, cell_cm)
-                    save_landing(trip["id"], measured)
+                    print("  saved" if save_landing(trip["id"], measured) else "  (couldn't save it: no trip log)")
 
+            if n == len(plan):
+                break
+            if not args.walk_home:
+                if input("  Put Pupper back at its start by hand, then press Enter (w + Enter: it walks back) ").strip().lower() != "w":
+                    continue
             print("  walking back to the start")
             res = http("/board/go_home", {k: home[k] for k in ("x", "y", "heading_deg")})
             back = wait_for("going", HOME_TIMEOUT_S)["result"] if res["success"] else res

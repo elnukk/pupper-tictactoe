@@ -14,7 +14,8 @@ trick by one or more), so playing one is a controller switch into trick mode:
                  playback_s, active_s, cross_fade_s and an n x 12 table) played
                  once through the locomotion policy, the way the joystick's game
                  mode plays the jump. Only references the locomotion policy was
-                 trained on work (the default policy knows its jump).
+                 trained on work (the course default policy knows its jump; our
+                 walking policy, WALK_POLICY, knows none).
 
 trick.yaml fields: description (what Gemini reads), type, policy or reference,
 start_pose / end_pose (standing, sitting or lying), and for policies an optional
@@ -79,11 +80,16 @@ TRICK_DIR = Path(__file__).resolve().parent.parent / "tricks"
 TRICK_INIT_S = 0.5
 TRICK_FADE_S = 1.0
 
-# The locomotion controller Gemini drives: the course default policy with the
-# running cap lifted and reference tricks enabled. The joystick's X controller
-# (neural_controller_default) keeps its walk-only caps.
+# The locomotion controller Gemini drives (and the board game walks with): the
+# course default controller's settings with our own walking policy, WALK_POLICY.
+# That is a pinned copy of the joystick's square-button test policy
+# (neural_controller_student's test_policy.json, 2026-12-01), so a later deploy.sh
+# to the square button can't change the walk board/walk_calibration.yaml measured.
+# It is trained for |vx|, |vy| <= 0.3 m/s and |wz| <= 1 rad/s (its command_clip),
+# can't run, and has no jump slot, so reference tricks (the jump) don't play in it.
 WALK_CONTROLLER = "gemini_walk"
-WALK_SPEED_CAP = 1.5  # m/s, forward, backward and (clipped by the policy to 0.5) sideways
+WALK_POLICY = Path(__file__).resolve().parent / "walk_policy.json"
+WALK_SPEED_CAP = 0.3  # m/s, forward and backward: the policy's command_clip
 REFERENCE_SETTLE_S = 1.2  # after a reference trick's playback, time to land and settle
 # A walking policy (gemini_walk, or a trick's walk_policy) holds its default pose for
 # init_duration, then fades the policy in over fade_in_duration (2 s + 2 s).
@@ -297,15 +303,16 @@ def reference_message_data(trick: Trick) -> list[float]:
 
 
 def walk_controller_params(base: dict) -> dict:
-    """The gemini_walk controller: the course default controller, able to run and to
-  play reference tricks, with no joystick game features."""
+    """The gemini_walk controller: the course default controller with WALK_POLICY
+  (the square button's test policy), no joystick game features."""
     params = dict(base)
     params.pop("chord_partner", None)
     params.update(
+        model_path=str(WALK_POLICY),
         game_buttons=False,
         speed_cap=WALK_SPEED_CAP,
         max_vx_forward=WALK_SPEED_CAP,
         max_vx_backward=WALK_SPEED_CAP,
-        reference_tricks=True,
+        reference_tricks=False,  # WALK_POLICY has no jump slot to play them through
     )
     return params

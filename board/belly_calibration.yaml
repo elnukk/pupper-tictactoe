@@ -2,10 +2,28 @@
 # 2026-11-29: 0.84 ahead / -0.34 left (a real X read by eye, trip 20261129-211018), then shifted by
 # the average miss of the next two stamps measured by eye (cells 4 and 1: 1.8 cm short, 0.8 cm right
 # of where Pupper aimed). Refine with more measured stamps: shift by their average miss again.
-ahead_cm: -0.96
+# 2026-11-30: stamps land about 1 cm past the cell's middle (by eye): ahead_cm +1.0, so Pupper stops
+# 1 cm sooner. (Landing past the target by d: add d here; short of it: take d off.)
+# 2026-11-30: then about 1 cm to Pupper's left of the middle (by eye; the camera's own guess said 2.3):
+# left_cm +1.0, so the stamp lands 1 cm further right. (Landing left of the target by d: add d; right: take d off.)
+# 2026-12-01: then about 1 cm to Pupper's right (by eye): left_cm -1.0, back to -1.14. (The two by-eye
+# shifts cancel: if it lands left again, the truth is likely in between, about -0.64.)
+ahead_cm: 0.04
 left_cm: -1.14
 samples:
 - ahead_cm: -0.96
   left_cm: -1.14
   how: 0.84/-0.34 from trip 20261129-211018's X, shifted by the eye-measured misses of trips 213204 and 213434
   date: 2026-11-29 21:40
+- ahead_cm: 0.04
+  left_cm: -1.14
+  how: -0.96 shifted +1.0 cm forward; stamps landed ~1 cm past the middle by eye
+  date: 2026-11-30
+- ahead_cm: 0.04
+  left_cm: -0.14
+  how: left_cm -1.14 shifted +1.0; stamps landed ~1 cm to Pupper's left of the middle by eye
+  date: 2026-11-30
+- ahead_cm: 0.04
+  left_cm: -1.14
+  how: left_cm -0.14 shifted -1.0; stamps landed ~1 cm to Pupper's right of the middle by eye
+  date: 2026-12-01

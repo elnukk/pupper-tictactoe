@@ -138,6 +138,13 @@ few cells at each stop, so each cell is read from the nearest stop that saw its 
 is filled in from the game so far. If it can't be, Pupper asks which cell the person played. It
 then stamps from the middle and backs off to rest again.
 
+Ink, from down there, is a thin dark stroke (`belly.stroke_ink`). Shadows, the feet's shade, a lamp's
+tint and the grid lines are wide or soft, so none of them count. On the person's turn Pupper looks
+only for what's new (`_new_since` in `lab/board_game.py`): marks already played stay where they
+were, its own stamp is where it pressed, and the person's move is the one free cell that reads O. A
+stray reading elsewhere doesn't stop the game. When it can't tell, Gemini asks which cell they
+played (`pupper_move(their_move=...)`). When Pupper goes first it doesn't look at all.
+
 ### Steering by the USB camera (`steer_camera: usb` in `stamp.yaml`)
 
 The USB camera, mounted on Pupper below the fisheye and tilted about 40-55 degrees down, is

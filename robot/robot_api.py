@@ -77,9 +77,10 @@ from tricks import TRICK_FADE_S, TRICK_INIT_S, WALK_CONTROLLER, WALK_READY_S, Tr
 
 log = logging.getLogger("robot_api")
 
-# The locomotion controller Gemini drives: gemini_walk, the course default policy
-# (the joystick's X button) loaded by our launch file with running allowed and
-# reference tricks enabled. See tricks.py.
+# The locomotion controller Gemini drives: gemini_walk, the joystick square button's
+# test policy (pinned in robot/walk_policy.json) loaded by our launch file with the
+# course default controller's settings. It walks up to 0.3 m/s and 1 rad/s and
+# can't run or play reference tricks. See tricks.py.
 LOCOMOTION_CONTROLLER = WALK_CONTROLLER
 
 # The states that aren't a trick (a trick's state is its Trick).
@@ -108,6 +109,8 @@ SAFE_GYRO_RAD_S = 0.5
 SAFE_STILL_S = 1.0
 SAFE_WAIT_S = 4.0  # how long standing up waits for the robot to settle
 ESTOP_LOG = "Emergency stop triggered"
+WALK_ALIVE_LOG = "Policy inference took"  # the walking policy logs this every step while it runs ...
+WALK_SILENT_S = 1.5  # ... so active but silent this long, it has latched an e-stop
 FELL_MESSAGE = (
     "the robot fell over: its tilt e-stop tripped and the motors only damp now. "
     "A person should set it upright on its feet; then call stand_up"
@@ -121,11 +124,11 @@ class MoveLimits:
     vx_min: float = 0.2  # m/s
     vy_min: float = 0.2  # m/s
     wz_min: float = 20.0  # deg/s
-    vx_max: float = 1.5  # m/s; above about 0.5 the default policy runs
-    vy_max: float = 0.5  # m/s, the policy's trained sideways range
-    wz_max: float = 114.0  # deg/s, the policy's trained 2 rad/s
+    vx_max: float = 0.3  # m/s, the walking policy's trained range (its command_clip; it can't run)
+    vy_max: float = 0.3  # m/s, its trained sideways range
+    wz_max: float = 57.0  # deg/s, its trained 1 rad/s (57.3 deg/s)
     duration_max: float = 20.0  # s: long enough for a 1 m circle at a walk
-    distance_max: float = 7.0  # m in one move (a 1 m circle is 6.3 m), so a run can't cross the room
+    distance_max: float = 7.0  # m in one move (a 1 m circle is 6.3 m), so a walk can't cross the room
 
 
 LIMITS = MoveLimits()
@@ -135,8 +138,8 @@ LIMITS = MoveLimits()
 class Speeds:
     """How Pupper walks in a state: default speeds, and the limits check_move enforces."""
 
-    walk: float = 0.4  # m/s: move's and arc's speed when Gemini gives none
-    turn: float = 60.0  # deg/s: turn's speed (and arc's, for a sharp corner)
+    walk: float = 0.25  # m/s: move's and arc's speed when Gemini gives none
+    turn: float = 45.0  # deg/s: turn's speed (and arc's, for a sharp corner)
     limits: MoveLimits = field(default_factory=lambda: LIMITS)
     where: str = ""  # "" in locomotion; " (in <trick>)" in a walking trick, for refusals
 
@@ -240,6 +243,11 @@ class Robot:
         self.imu: collections.deque = collections.deque()  # (monotonic t, tilt deg, gyro rad/s)
         self.node.create_subscription(Imu, "/imu_sensor_broadcaster/imu", self._on_imu, 10)
         self.node.create_subscription(Log, "/rosout", self._on_rosout, 100)
+        # The walking policy logs every step it computes ("Policy inference took ..."). Active but silent,
+        # its tilt e-stop has latched: a restarted server never saw that happen (2026-11-30: it then said
+        # "already standing" to every stand-up while the legs hung limp).
+        self.rosout_since = time.monotonic()
+        self.walk_heard_at = 0.0
         log.info("tool server ready: %d tricks, locomotion controller %s", len(self.tricks), LOCOMOTION_CONTROLLER)
 
     # ---------------------------------------------------------------- time
@@ -277,6 +285,9 @@ class Robot:
 
     def _on_rosout(self, msg: Log) -> None:
         name = msg.name.rsplit(".", 1)[-1]
+        if name == LOCOMOTION_CONTROLLER and msg.msg.startswith(WALK_ALIVE_LOG):
+            self.walk_heard_at = time.monotonic()
+            return
         if msg.msg != ESTOP_LOG or name not in self.leg_controllers:
             return
         if time.monotonic() - self.gamepad_estop_at < 2.0:
@@ -307,6 +318,14 @@ class Robot:
         if gyro > SAFE_GYRO_RAD_S:
             return False, "the robot is still moving or being handled; let it rest on the ground"
         return True, f"upright ({tilt:.0f} degrees) and still"
+
+    async def _walk_latched(self) -> bool:
+        """Is the (active) walking controller silent, its e-stop latched? Its policy logs every step
+        while it runs; a server that just started listens WALK_SILENT_S first."""
+        wait = self.rosout_since + WALK_SILENT_S + 0.5 - time.monotonic()
+        if wait > 0 and time.monotonic() - self.walk_heard_at > WALK_SILENT_S:
+            await asyncio.sleep(wait)
+        return time.monotonic() - self.walk_heard_at > WALK_SILENT_S
 
     async def _wait_upright(self) -> tuple[bool, str]:
         deadline = time.monotonic() + SAFE_WAIT_S
@@ -351,6 +370,10 @@ class Robot:
         if not states:
             return Result(False, "controller_manager is not running; is the robot stack launched?")
         recovered = ""
+        if (activate == [LOCOMOTION_CONTROLLER] and not self.fallen and states.get(LOCOMOTION_CONTROLLER) == "active"
+                and await self._walk_latched()):
+            self.fallen = LOCOMOTION_CONTROLLER  # (stand up through the fall recovery below)
+            log.warning("%s is active but its policy has stopped (a latched e-stop): restarting it", LOCOMOTION_CONTROLLER)
         if self.fallen and activate:
             ok, why = await self._wait_upright()
             if not ok:

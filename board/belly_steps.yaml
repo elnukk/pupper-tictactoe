@@ -1,21 +1,123 @@
-# Pupper's small moves, measured from straight above by board/belly.py --steps (2026-11-29).
-# Each: a timed move at speed (m/s; left positive) for seconds, and what it really did: cm
-# forward and left, degrees turned (left positive). Right steps go much further than left ones,
-# back ones further than forward ones, and most turn Pupper right a little.
-date: 2026-11-29 20:58
+# Written by board/belly.py --steps: Pupper's small moves, measured from straight above.
+date: 2026-12-01 16:46
 moves:
-- {move: left, speed: 0.2, seconds: 0.3, forward_cm: 1.1, left_cm: 4.3, turned_deg: -3.5}
-- {move: left, speed: -0.2, seconds: 0.3, forward_cm: -1.1, left_cm: -6.8, turned_deg: -1.7}
-- {move: left, speed: 0.2, seconds: 0.2, forward_cm: -0.8, left_cm: 1.2, turned_deg: -1.2}
-- {move: left, speed: -0.2, seconds: 0.2, forward_cm: -2.2, left_cm: -6.9, turned_deg: -0.8}
-- {move: left, speed: 0.15, seconds: 0.3, forward_cm: 0.2, left_cm: 1.5, turned_deg: -1.1}
-- {move: left, speed: -0.15, seconds: 0.3, forward_cm: -0.7, left_cm: -5.0, turned_deg: -1.6}
-- {move: left, speed: 0.1, seconds: 0.4, forward_cm: -4.3, left_cm: 2.7, turned_deg: -0.1}
-- {move: left, speed: -0.1, seconds: 0.4, forward_cm: -1.3, left_cm: -3.9, turned_deg: -1.1}
-- {move: forward, speed: 0.2, seconds: 0.3, forward_cm: 5.1, left_cm: -1.5, turned_deg: -3.7}
-- {move: forward, speed: -0.2, seconds: 0.3, forward_cm: -11.3, left_cm: 1.9, turned_deg: -1.8}
-- {move: forward, speed: 0.2, seconds: 0.2, forward_cm: 2.8, left_cm: -0.2, turned_deg: 2.3}
-- {move: forward, speed: -0.2, seconds: 0.2, forward_cm: -6.1, left_cm: 0.5, turned_deg: 2.1}
-- {move: forward, speed: 0.15, seconds: 0.3, forward_cm: 5.5, left_cm: -2.3, turned_deg: -4.1}
-- {move: forward, speed: -0.15, seconds: 0.3, forward_cm: -6.7, left_cm: -0.1, turned_deg: -8.0}
-- {move: forward, speed: 0.1, seconds: 0.4, forward_cm: 2.0, left_cm: 0.3, turned_deg: -1.9}
+- move: left
+  speed: 0.2
+  seconds: 0.3
+  forward_cm: -2.0
+  left_cm: 7.32
+  turned_deg: -2.05
+- move: left
+  speed: -0.2
+  seconds: 0.3
+  forward_cm: -0.62
+  left_cm: -10.9
+  turned_deg: -2.46
+- move: left
+  speed: 0.2
+  seconds: 0.2
+  forward_cm: -0.47
+  left_cm: 4.08
+  turned_deg: -1.75
+- move: left
+  speed: -0.2
+  seconds: 0.2
+  forward_cm: 0.12
+  left_cm: -5.3
+  turned_deg: -0.01
+- move: left
+  speed: 0.15
+  seconds: 0.3
+  forward_cm: -0.6
+  left_cm: 5.42
+  turned_deg: -1.01
+- move: left
+  speed: -0.15
+  seconds: 0.3
+  forward_cm: 0.48
+  left_cm: -8.73
+  turned_deg: -1.14
+- move: left
+  speed: 0.1
+  seconds: 0.4
+  forward_cm: -1.16
+  left_cm: 5.45
+  turned_deg: -0.55
+- move: left
+  speed: -0.1
+  seconds: 0.4
+  forward_cm: 0.44
+  left_cm: -7.36
+  turned_deg: 0.1
+- move: forward
+  speed: 0.2
+  seconds: 0.3
+  forward_cm: 5.37
+  left_cm: 1.59
+  turned_deg: 2.18
+- move: forward
+  speed: -0.2
+  seconds: 0.3
+  forward_cm: -9.16
+  left_cm: -0.21
+  turned_deg: 4.8
+- move: forward
+  speed: 0.2
+  seconds: 0.2
+  forward_cm: 5.13
+  left_cm: 2.59
+  turned_deg: 5.41
+- move: forward
+  speed: -0.2
+  seconds: 0.2
+  forward_cm: -3.14
+  left_cm: -1.57
+  turned_deg: 1.88
+- move: forward
+  speed: 0.15
+  seconds: 0.3
+  forward_cm: 4.46
+  left_cm: -0.13
+  turned_deg: -1.83
+- move: forward
+  speed: -0.15
+  seconds: 0.3
+  forward_cm: -7.88
+  left_cm: -1.98
+  turned_deg: -5.82
+- move: forward
+  speed: 0.1
+  seconds: 0.4
+  forward_cm: 1.82
+  left_cm: -0.6
+  turned_deg: 1.5
+- move: forward
+  speed: -0.1
+  seconds: 0.4
+  forward_cm: -5.85
+  left_cm: -1.28
+  turned_deg: -4.56
+- move: turn
+  speed: 20.0
+  seconds: 0.3
+  forward_cm: 1.66
+  left_cm: 0.59
+  turned_deg: 2.34
+- move: turn
+  speed: -20.0
+  seconds: 0.3
+  forward_cm: -0.74
+  left_cm: -1.39
+  turned_deg: -6.08
+- move: turn
+  speed: 20.0
+  seconds: 0.5
+  forward_cm: -0.05
+  left_cm: 0.82
+  turned_deg: 7.55
+- move: turn
+  speed: -20.0
+  seconds: 0.5
+  forward_cm: -0.57
+  left_cm: -1.24
+  turned_deg: -8.04

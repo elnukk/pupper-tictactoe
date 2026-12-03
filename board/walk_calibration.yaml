@@ -1,27 +1,27 @@
 # Written by board/calibrate_walk.py: how far Pupper's timed walks really go.
 forward:
   speed: 0.2
-  rate: 28.87  # scaled by hand x1.15 (measured 25.1): in the stamping trips of 2026-11-28/29 forward steps went ~1.15x as far as asked
-  offset: -0.25
+  rate: 25.13
+  offset: 1.16
 sideways:
   speed: 0.2
-  rate: 26.18
-  offset: -3.93
+  rate: 21.24
+  offset: 4.0
 turn:
   speed: 20.0
-  rate: 18.11
-  offset: -0.19
+  rate: 14.4
+  offset: 1.84
 backward:
   speed: 0.2
-  rate: 27.51
-  offset: 0.68
-camera_yaw_deg: 5.86  # recomputed: the script mis-signed backward moves (gave 15.7)
+  rate: 12.82
+  offset: 7.5
+camera_yaw_deg: 5.39
 measured: true
 notes:
-  backward_spread_cm: 0.7
-  forward_spread_cm: 1.2
-  sideways_spread_cm: 2.88
-  turn_spread_deg: 2.38
-  samples: 36
-  date: 2026-11-26 14:15
-  lens_height_cm: 20.9
+  backward_spread_cm: 1.66
+  forward_spread_cm: 0.37
+  sideways_spread_cm: 3.03
+  turn_spread_deg: 1.05
+  samples: 28
+  date: 2026-12-01 16:36
+  lens_height_cm: 22.0

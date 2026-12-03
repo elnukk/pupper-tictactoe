@@ -15,8 +15,10 @@ LINES = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4
 LINE_NAMES = ["the far row", "the middle row", "the near row", "the left column", "the middle column",
               "the right column", "the diagonal from far left", "the diagonal from far right"]
 # Where each cell is, from Pupper's side ("far" = away from Pupper, "left" = Pupper's left).
-CELL_NAMES = ["far left corner", "far middle", "far right corner", "middle left", "center",
-              "middle right", "near left corner", "near middle", "near right corner"]
+# Where each cell is, said the way people say it (2026-12-01: "top left", not "cell 1"), as seen from
+# Pupper's side of the board: the top row is the far row, left is Pupper's left.
+CELL_NAMES = ["top left corner", "top middle", "top right corner", "middle left", "center",
+              "middle right", "bottom left corner", "bottom middle", "bottom right corner"]
 DIFFICULTIES = ["easy", "normal", "unbeatable"]
 SLIP = {"easy": 0.6, "normal": 0.2, "unbeatable": 0.0}  # chance of a random move instead of the best
 
@@ -26,8 +28,8 @@ def other(mark: str) -> str:
 
 
 def cell_name(i: int) -> str:
-    """'cell 5 (center)' for index 4."""
-    return f"cell {i + 1} ({CELL_NAMES[i]})"
+    """'the center' for index 4: the place, never a number (that's what Pupper says)."""
+    return f"the {CELL_NAMES[i]}"
 
 
 def winner(board: str) -> tuple[str, int] | None:

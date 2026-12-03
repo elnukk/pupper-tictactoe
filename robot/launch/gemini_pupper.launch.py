@@ -6,8 +6,9 @@ e-stop) exactly as pupper_gait_deploy installs it, and adds:
   - cmd_vel_mux, so the joystick, Gemini and the person follower share /cmd_vel
   - the person follower: your Lab 5 follow-me (follow_me_pupper/robot/follow_service.py)
     when that repo is on the robot, else the monorepo's simple follower
-  - gemini_walk, the walking controller Gemini drives (default policy, running
-    allowed, reference tricks such as the jump enabled), and one controller per
+  - gemini_walk, the walking controller Gemini and the board game drive (the
+    joystick square button's test policy, pinned in robot/walk_policy.json: walks
+    up to 0.3 m/s, can't run or jump), and one controller per
     policy trick in <repo>/tricks (see robot/tricks.py). Every motion Gemini asks
     for is one of these policies; there is no open-loop trick player.
 The joystick still drives the robot, now through the mux, where it outranks Gemini.
@@ -38,7 +39,7 @@ COURSE_CONFIG = PathJoinSubstitution([FindPackageShare("neural_controller"), "la
 
 def gemini_controllers():
     """Write one parameter file for the controllers Gemini adds, and spawn them inactive:
-    gemini_walk (the course default policy, able to run and play reference tricks)
+    gemini_walk (the square button's test policy, pinned in robot/walk_policy.json)
     and one NeuralController per policy trick. All start from the course default
     controller's settings; the course's own controllers are left as they are."""
     from ament_index_python.packages import get_package_share_directory

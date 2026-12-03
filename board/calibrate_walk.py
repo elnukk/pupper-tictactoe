@@ -2,7 +2,7 @@
 """Measure how far Pupper's timed walks really go, using the board as a ruler.
 
     robot/start.sh --kiosk                      # first: the robot stack and server running
-    python3 board/calibrate_walk.py             # then: the board's near edge 10-20 cm in front of Pupper
+    python3 board/calibrate_walk.py             # then: the board's near edge ~8 cm in front of Pupper
     python3 board/calibrate_walk.py --dry-run   # only look and print where Pupper is: nothing moves
 
 Pupper looks at the board, walks a short timed move (forward, sideways or a
@@ -14,10 +14,11 @@ far the camera looks off Pupper's walking direction. It prints how much the
 moves varied: that spread is about how far off a blind stamp will land.
 
 Lay the board flat and taped down, "Pupper's side" towards Pupper, with its
-near edge 10-20 cm in front of Pupper's face, where Pupper reads it (with the
-A4 board, about 12 cm). Forward moves may walk partly onto the board: Pupper
-still sees its far markers from there, and a look that loses the board is
-skipped. Moves are short (at most about 14 cm or 30 degrees) and always walked
+near edge about 8 cm (3-15 cm) in front of Pupper's lens. Forward moves walk
+towards the board first and may walk partly onto it: Pupper still sees its far
+markers from there (it reads the board with the lens 12 cm over the near edge),
+while walking back overshoots (~1.5x forward), and from 25+ cm out it loses the
+board. A look that loses the board is skipped. Moves are short (at most about 14 cm or 30 degrees) and always walked
 back. Ctrl-C stops Pupper.
 Calibrate again on a different floor.
 """
@@ -126,8 +127,9 @@ def main() -> int:
           f"{p.x - w / 2:+.0f} cm to the right of its middle, turned {sp.turn_between(p.heading, sp.FACING):+.0f} deg")
     if args.dry_run:
         return 0
-    if not 5 <= gap <= 30:
-        print("put the board's near edge 10-20 cm in front of Pupper's lens, where it reads the board")
+    if not 3 <= gap <= 15:
+        print("put the board's near edge about 8 cm (3-15 cm) in front of Pupper's lens: walking back goes"
+              " further than walking forward, and from much further out the fisheye loses the board")
         return 1
 
     print("standing up...")
@@ -151,7 +153,7 @@ def main() -> int:
         nonlocal home
         http("/tools/stop", {})
         while True:
-            input("    lost the board: put Pupper back (board's near edge ~10 cm away, centred, square)"
+            input("    lost the board: put Pupper back (board's near edge ~8 cm away, centred, square)"
                   " and press Enter (Ctrl-C stops) ")
             now = looker.pose()
             if now is not None:
@@ -177,8 +179,10 @@ def main() -> int:
     try:
         for rnd in range(args.rounds):
             for axis, durations in DURATIONS.items():
-                # Forward: away from the board first, so Pupper never walks onto it.
-                signs = (-1, 1) if axis == "forward" else (1, -1)
+                # Forward: towards the board first. Walking back goes ~1.5x as far as walking forward
+                # (2026-12-01 policy: 0.55 s back is ~19 cm), so away-first left Pupper 25-40 cm out,
+                # where the fisheye loses the board. It still reads it with the lens 12 cm over the edge.
+                signs = (1, -1)
                 for seconds in durations:
                     for sign in signs:
                         before = looker.pose()

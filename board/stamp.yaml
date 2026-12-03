@@ -13,7 +13,7 @@ stamp_behind_camera_cm: 7.5   # the 17 mm stamp: "about 4 fingers" behind the le
 # over the hind legs (it's in the recorded motion), and the feet slip some more. Pupper aims the
 # stamp this much past the cell, so it lands on it. Measured 2026-11-29, crouching in place (no
 # walking) three times: 5 cm back every time. Stamps that miss forward or back after this are the walk.
-crouch_shift_cm: 8
+crouch_shift_cm: 5
 stamp_left_of_camera_cm: 0.0  # the stamp sits straight behind the lens
 
 # The trick that presses the stamp down. It must start and end standing. stamp_press is push_up

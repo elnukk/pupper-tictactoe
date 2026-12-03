@@ -46,6 +46,8 @@ def show_steps(t: dict) -> None:
             spread = f", spread {s['spread']:.1f} cm" if "spread" in s else ""
             spread += f", markers {s['marker_ids']}" if "marker_ids" in s else ""
             spread += f" ({s['camera']} camera, fit {s['fit_px']:.1f} px)" if "fit_px" in s else ""
+            if s.get("by_estimate"):  # (not a look: where the last move should have left it)
+                spread = " (NOT SEEN: where the move should have left it)"
             print(f"  look: {s['gap']:+5.1f} cm from the board, {s['markers']} markers{spread};"
                   f" stamp needs fwd {s['forward']:+5.1f}, left {s['left']:+5.1f}, turn {s['turn']:+5.1f}{moved}")
         elif s["kind"] == "touch" and "lost" in s:

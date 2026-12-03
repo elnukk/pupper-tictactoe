@@ -528,19 +528,22 @@ class BoardReader:
         return np.array(img, np.float64).reshape(-1, 2), np.array(board, np.float64).reshape(-1, 2)
 
     # ------------------------------------------------------------------------- cells
-    def _score(self, top: np.ndarray) -> list[list[Cell]]:
-        gray = cv2.cvtColor(top, cv2.COLOR_BGR2GRAY).astype(np.float64) if top.ndim == 3 else top.astype(np.float64)
-        sat = cv2.cvtColor(top, cv2.COLOR_BGR2HSV)[..., 1].astype(np.float64) if top.ndim == 3 else np.zeros_like(gray)
-        gx, gy = self.layout.grid_origin
-        g = self.layout.s(self.layout.grid)
+    def _score(self, top: np.ndarray, ink: np.ndarray | None = None) -> list[list[Cell]]:
+        """The 9 cells' marks from the top-down board. ink: which top-down pixels are ink, when the
+        caller knows better (the belly camera: thin strokes only, belly.stroke_ink); else as below."""
         p = TOPDOWN_PX_PER_CM
-        # Ink is darker than the paper right around it. Far away the camera blurs
-        # even a thick black stroke to a light grey (the grid lines come out ~15%
-        # darker than the paper at 45 cm), so compare with the local paper, not black.
-        k = int(1.5 * p) | 1  # wider than any blurred stroke, so the paper's level shows through
-        paper = cv2.GaussianBlur(cv2.dilate(gray, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))), (0, 0), k / 3)
-        paper_sat = np.percentile(sat[int(gy * p):int((gy + g) * p), int(gx * p):int((gx + g) * p)], 50)
-        ink = (gray < INK_CONTRAST * paper) | ((sat > paper_sat + 70) & (gray < 0.95 * paper))  # dark, or coloured ink
+        if ink is None:
+            gray = cv2.cvtColor(top, cv2.COLOR_BGR2GRAY).astype(np.float64) if top.ndim == 3 else top.astype(np.float64)
+            sat = cv2.cvtColor(top, cv2.COLOR_BGR2HSV)[..., 1].astype(np.float64) if top.ndim == 3 else np.zeros_like(gray)
+            gx, gy = self.layout.grid_origin
+            g = self.layout.s(self.layout.grid)
+            # Ink is darker than the paper right around it. Far away the camera blurs
+            # even a thick black stroke to a light grey (the grid lines come out ~15%
+            # darker than the paper at 45 cm), so compare with the local paper, not black.
+            k = int(1.5 * p) | 1  # wider than any blurred stroke, so the paper's level shows through
+            paper = cv2.GaussianBlur(cv2.dilate(gray, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))), (0, 0), k / 3)
+            paper_sat = np.percentile(sat[int(gy * p):int((gy + g) * p), int(gx * p):int((gx + g) * p)], 50)
+            ink = (gray < INK_CONTRAST * paper) | ((sat > paper_sat + 70) & (gray < 0.95 * paper))  # dark, or coloured ink
 
         cells = []
         for r in range(3):

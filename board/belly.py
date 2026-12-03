@@ -6,6 +6,7 @@
     python3 board/belly.py FILE.jpg   # a saved frame
     python3 board/belly.py --calibrate   # stamp once in place: learn where the stamp lands in the camera's view
     python3 board/belly.py --steps       # measure Pupper's smallest moves (tiny moves there and back, over the grid)
+    python3 board/belly.py --steps --resume   # after it lost the board: keep what it measured, do the rest
 
 From about 13 cm up it sees the whole grid at ~60 px per cm. It finds the grid's four inner
 crossings (the middle square's corners, at known places on the board), and from them where
@@ -373,7 +374,11 @@ def topdown(frame: np.ndarray, pose: BellyPose, layout: Layout, params: Path = u
 # Reading the marks from the belly (2026-11-29). Pupper's own body is in the picture: the clear tube
 # in front of the camera (top middle, always the same place) and the front feet and shins (left and
 # right; they move with the stance). A cell under any of them can't be read from that spot.
-TUBE_BOX = (0.43, 0.0, 0.67, 0.25)  # the tube, as fractions of the frame: left, top, right, bottom
+TUBE_BOX = (0.49, 0.0, 0.67, 0.21)  # the tube, as fractions of the frame: left, top, right, bottom. (It was
+# 0.43-0.67 x 0-0.25, well past the tube, which ends ~0.50 from the left and ~0.19 down in every frame: it clipped
+# the person's O (2026-12-01 top left, 2026-12-02 top right), the paper filled in there broke the ring, and no stop
+# read it. Re-read on the ~140 saved belly frames, the tighter box only turned hidden cells into what was there,
+# and dropped one X that wasn't.)
 FOOT_THICK = 0.045  # (of the frame's width) dark or blue blobs thicker than this are feet, not ink
 CELL_MIDDLE = 0.15  # a cell is read only if its middle (all but this fraction of it on each side) ...
 CELL_SEEN = 0.98  # ... is this much in plain view; what's hidden round its edge is filled in from the paper
@@ -398,17 +403,109 @@ def obstruction(frame: np.ndarray) -> np.ndarray:
     return body
 
 
+# Ink, seen from the belly (2026-11-30): its marks are thin strokes, much darker than the paper right
+# beside them (pen, stamp). Pupper's shadow, its feet's shade and the lamp's tint are wide and soft, and
+# read as X's when ink is just "darker than the paper around" (an empty board read X X X). The grid
+# lines (0.84 cm) are thicker than STROKE_CM, so they aren't ink either.
+STROKE_CM = 0.7  # ink: a dark stroke thinner than this ...
+STROKE_CONTRAST = 0.25  # ... at least this much darker than the paper right beside it
+MARK_GAP_CM = 1.0  # ink pieces this close to the biggest one are the same mark (a patchy stamp, a broken ring)
+LINE_PAD_CM = 0.2  # the printed grid lines, widened this much each side (the pose is off by a few mm), aren't ink
+LINE_LIKE_CM = (3.0, 0.6)  # nor is a piece longer than this and thinner than that: a grid line's edge, the
+# pose off by a few degrees. (The stamp's X is 1.7 cm across; an O isn't thin.)
+
+
+def stroke_ink(top: np.ndarray) -> np.ndarray:
+    """The ink in a top-down view (bool): thin dark strokes only (see STROKE_CM)."""
+    from board_vision import TOPDOWN_PX_PER_CM
+    gray = cv2.cvtColor(top, cv2.COLOR_BGR2GRAY).astype(np.float32) if top.ndim == 3 else top.astype(np.float32)
+    k = int(STROKE_CM * TOPDOWN_PX_PER_CM) | 1
+    paper = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    return (paper - gray) > STROKE_CONTRAST * paper
+
+
+def _line_like(piece: np.ndarray) -> bool:
+    """Is this piece of ink a straight thin strip (LINE_LIKE_CM), not a mark?"""
+    from board_vision import TOPDOWN_PX_PER_CM
+    ys, xs = np.nonzero(piece)
+    if len(xs) < 5:
+        return False
+    (_, _), (a, b), _ = cv2.minAreaRect(np.column_stack([xs, ys]).astype(np.float32))
+    long, short = max(a, b) / TOPDOWN_PX_PER_CM, min(a, b) / TOPDOWN_PX_PER_CM
+    return long > LINE_LIKE_CM[0] and short < LINE_LIKE_CM[1]
+
+
+def _ring_and_centre(mark: np.ndarray, cell_px: float) -> tuple[float, float]:
+    """(hole, centre ink) of one mark, as board_vision._shape, but without clearing the window's
+    edge first (the grid lines aren't ink here, so they can't close a hole): an O drawn big, up to
+    the lines, still rings its paper."""
+    from board_vision import X_CENTRE_SIZE
+    if not mark.any():
+        return 0.0, 0.0
+    k = max(3, int(cell_px * 0.06) | 1)  # seal small gaps a blurred or patchy ring breaks into
+    m = cv2.morphologyEx(mark.astype(np.uint8) * 255, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    outside = cv2.copyMakeBorder(255 - m, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=255)
+    cv2.floodFill(outside, None, (0, 0), 0)  # paper reachable from the edge isn't enclosed
+    hole = float(np.count_nonzero(outside)) / (cell_px * cell_px)
+    ys, xs = np.nonzero(mark)
+    size = max(int(np.ptp(xs)), int(np.ptp(ys))) + 1
+    r = max(2, min(int(cell_px * 0.1), int(size * X_CENTRE_SIZE)))
+    cy, cx = int(ys.mean()), int(xs.mean())
+    mid = mark[max(0, cy - r):cy + r, max(0, cx - r):cx + r]
+    return hole, float(mid.mean()) if mid.size else 0.0
+
+
+def _marks(top: np.ndarray, layout: Layout) -> list:
+    """Each cell's mark (board_vision.Cell, row by row) from its thin-stroke ink: the biggest piece
+    of ink in it (with any close by), judged by its shape alone, so specks and smudges elsewhere in
+    the cell don't move it: "." none, "X" the strokes cross at its middle, "O" it rings paper, else "?"."""
+    from board_vision import (MARK_MIN_CM2, O_HOLE_ABOVE, SHAPE_INSET_O, SPECK_PX, TOPDOWN_PX_PER_CM,
+                              X_CENTRE_ABOVE, Cell)
+    p = TOPDOWN_PX_PER_CM
+    ink = stroke_ink(top).astype(np.uint8)  # (specks go by their size below: opening would break a pen-thin O)
+    for x, y, w, h in layout.grid_lines():
+        d = LINE_PAD_CM
+        cv2.rectangle(ink, (int((x - d) * p), int((y - d) * p)), (int((x + w + d) * p), int((y + h + d) * p)), 0, -1)
+    out = []
+    for r in range(3):
+        for c in range(3):
+            cx, cy = layout.cell_center(r, c)
+            w = layout.cell / 2 * (1 - 2 * SHAPE_INSET_O)  # (an O up to ~5.5 cm across fits whole)
+            win = ink[int((cy - w) * p):int((cy + w) * p), int((cx - w) * p):int((cx + w) * p)]
+            n, lab, stats, _ = cv2.connectedComponentsWithStats(win, connectivity=8)
+            lines = {i for i in range(1, n) if _line_like(lab == i)}
+            mark, hole, mid = ".", 0.0, 0.0
+            pieces = [i for i in range(1, n) if i not in lines]
+            if pieces:
+                big = max(pieces, key=lambda i: stats[i, cv2.CC_STAT_AREA])
+                if stats[big, cv2.CC_STAT_AREA] >= MARK_MIN_CM2 * p * p:
+                    gap = MARK_GAP_CM * p
+                    bx, by, bw, bh = (int(stats[big, j]) for j in range(4))
+                    keep = np.zeros(win.shape, bool)
+                    for i in range(1, n):
+                        x, y, ww, hh = (int(stats[i, j]) for j in range(4))
+                        if stats[i, cv2.CC_STAT_AREA] < SPECK_PX * SPECK_PX or i in lines:
+                            continue
+                        if x <= bx + bw + gap and bx <= x + ww + gap and y <= by + bh + gap and by <= y + hh + gap:
+                            keep |= lab == i
+                    hole, mid = _ring_and_centre(keep, layout.cell * p)
+                    mark = "X" if mid > X_CENTRE_ABOVE else "O" if hole > O_HOLE_ABOVE else "?"
+            frac = float(win.mean()) if win.size else 0.0
+            out.append(Cell(r, c, mark, frac, mid, hole=hole))
+    return out
+
+
 def read_cells(frame: np.ndarray, pose: BellyPose, layout: Layout) -> list:
     """The 9 cells (board_vision.Cell, row by row from the far row) read from one belly frame, as
     board_vision reads them from its top-down view. What Pupper's body or the frame's edge hides is
     filled in from the paper around it first; a cell whose middle is hidden is "?", with in_view
     (of its middle) below CELL_SEEN: read it from another spot."""
-    from board_vision import BoardReader, TOPDOWN_PX_PER_CM
+    from board_vision import TOPDOWN_PX_PER_CM
     top = topdown(frame, pose, layout)
     clear = np.where(obstruction(frame), 0, 255).astype(np.uint8)
     seen = topdown(clear, pose, layout) > 128
     top = cv2.inpaint(top, (~seen).astype(np.uint8), 5, cv2.INPAINT_TELEA)
-    cells = [c for row in BoardReader(layout)._score(top) for c in row]
+    cells = _marks(top, layout)
     p, half = TOPDOWN_PX_PER_CM, layout.cell / 2 * (1 - 2 * CELL_MIDDLE)
     for c in cells:
         cx, cy = layout.cell_center(c.row, c.col)
@@ -643,20 +740,29 @@ def _look(layout: Layout, n: int = 3) -> BellyPose | None:
     return poses[i]
 
 
-def steps(layout: Layout) -> int:
-    """What Pupper's smallest moves really do, measured to the mm from straight above."""
+def steps(layout: Layout, resume: bool = False) -> int:
+    """What Pupper's smallest moves really do, measured to the mm from straight above.
+    resume: keep the moves already in belly_steps.yaml and measure only the rest (Pupper drifts:
+    right steps go further than left ones, so a full run can walk the grid out of view)."""
     try:
         http("/health")
     except Exception as e:
         print(f"no robot server ({e}): start it with robot/start.sh")
         return 1
-    print(f"{'move':28s} {'forward':>8s} {'left':>8s} {'turned':>8s}")
     rows = []
+    if resume and STEPS_FILE.exists():
+        rows = (yaml.safe_load(STEPS_FILE.read_text()) or {}).get("moves") or []
+        print(f"keeping the {len(rows)} moves already in {STEPS_FILE.name}")
+    done = {(r["move"], round(float(r["speed"]), 3), round(float(r["seconds"]), 3)) for r in rows}
+    again = "put Pupper back over the middle of the grid and run python3 board/belly.py --steps --resume"
+    print(f"{'move':28s} {'forward':>8s} {'left':>8s} {'turned':>8s}")
     for name, speed, secs in STEP_TESTS:
         for sign in (1, -1):
+            if (name, round(sign * speed, 3), round(secs, 3)) in done:
+                continue
             a = _look(layout)
             if a is None:
-                print("the belly camera doesn't see the board: put Pupper back over the middle of the grid")
+                print(f"the belly camera doesn't see the board: {again}")
                 return 1
             body = {"seconds": secs, {"left": "left", "forward": "forward", "turn": "turn"}[name]: sign * speed}
             res = http("/board/nudge", body)
@@ -666,7 +772,7 @@ def steps(layout: Layout) -> int:
             wait_idle()
             b = _look(layout)
             if b is None:
-                print("lost the board after that move: put Pupper back over the middle of the grid")
+                print(f"lost the board after that move: {again}")
                 return 1
             fwd, left = landing_offset(a, b.xy)
             turned = math.degrees(math.atan2(a.heading[0] * b.heading[1] - a.heading[1] * b.heading[0],
@@ -687,13 +793,14 @@ def main() -> int:
     ap.add_argument("--watch", action="store_true", help="keep looking")
     ap.add_argument("--calibrate", action="store_true", help="stamp once in place, to learn where the stamp lands")
     ap.add_argument("--steps", action="store_true", help="measure Pupper's smallest moves")
+    ap.add_argument("--resume", action="store_true", help="with --steps: keep the moves already measured, do the rest")
     ap.add_argument("--scale", type=float, default=1.4, help="the board's make_board.py --scale (A3: 1.4)")
     args = ap.parse_args()
     layout = Layout(scale=args.scale)
     if args.calibrate:
         return calibrate(layout)
     if args.steps:
-        return steps(layout)
+        return steps(layout, resume=args.resume)
     while True:
         frame = cv2.imread(args.image) if args.image else grab()
         if frame is None:
