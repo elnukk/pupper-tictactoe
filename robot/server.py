@@ -442,6 +442,57 @@ def health():
     return {"status": "running", "tools": tools is not None}
 
 
+# The belly camera, live, on a page of its own: to watch from a laptop (through the SSH tunnel) while the
+# kiosk runs the app on the robot. It shares the camera's stream with the game's reads, so it doesn't get in
+# their way; while the page is open the camera stays on (it's off otherwise, between reads).
+BELLY_PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Belly camera</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ccc; font: 14px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #bar { padding: 6px 12px; display: flex; gap: 16px; }
+  #wrap { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+  img { max-width: 100%; max-height: 100%; object-fit: contain; }
+</style></head>
+<body>
+<div id="bar"><b>Pupper's belly camera</b><span id="status">starting...</span></div>
+<div id="wrap"><img id="view" alt=""></div>
+<script>
+  const img = document.getElementById('view'), status = document.getElementById('status');
+  let shown = 0, t0 = performance.now();
+  async function loop() {
+    for (;;) {
+      try {
+        const r = await fetch('/camera/board?t=' + Date.now(), { cache: 'no-store' });
+        if (r.ok) {
+          const url = URL.createObjectURL(await r.blob());
+          const old = img.src;
+          img.src = url;
+          if (old) URL.revokeObjectURL(old);
+          shown++;
+          const s = (performance.now() - t0) / 1000;
+          if (s > 2) { status.textContent = (shown / s).toFixed(1) + ' frames/s'; shown = 0; t0 = performance.now(); }
+        } else {
+          status.textContent = await r.text();
+        }
+      } catch (e) {
+        status.textContent = "can't reach the robot server";
+      }
+      await new Promise(ok => setTimeout(ok, 150));
+    }
+  }
+  loop();
+</script>
+</body></html>"""
+
+
+@app.get("/belly")
+def belly_view():
+    """The belly camera, live (BELLY_PAGE)."""
+    return Response(content=BELLY_PAGE, media_type="text/html")
+
+
 # The built web app (npm run build in web/ -> web/dist/) is served at /, so the robot's own
 # browser, or a laptop through an SSH tunnel, opens everything from one address.
 if WEB_DIST.is_dir():

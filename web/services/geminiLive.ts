@@ -10,6 +10,21 @@ const CALL_QUIET_MS = 3000;  // ... and only once it has been this long without 
 const WATCH_MAX_MS = 30000;  // (still talking after this long: it's chatting with the person; leave it)
 const LINE_WATCH_MS = 7000;  // a line it should say: no speech this long after the reply
 
+// pupper_move's reply (or new_game's, when Pupper goes first) when Pupper stamps its move by itself once Gemini
+// has said it (lab/board_game.py, SELF_STAMP: change both together). The app starts finish_move when that line
+// has played, and passes its reply on as a note. (Told to say the move and then call finish_move, Gemini called
+// it at once and said the move after the stamp: it doesn't talk between a reply and its next call, 2026-12-02.)
+const SELF_STAMP_TOOLS = ['pupper_move', 'new_game'];
+const GAME_TOOLS = ['new_game', 'pupper_move', 'finish_move'];
+const SELF_STAMP_MARK = 'stamps your X by itself as soon as you';
+const AUTO_FINISH_MAX_MS = 20000;  // no line from Gemini by then: start the stamp anyway
+const AFTER_LINE_MS = 400;  // after its line has finished playing
+
+// Pupper won: its song plays on Pupper's own speaker (lab/board_game.py, WIN_SONG; change the wording in both
+// together). The laptop's mic would hear the lyrics as someone talking, so the app sends silence instead until
+// it's over, then tells Gemini to offer a rematch.
+const SONG_MARK = /Pupper's song plays on its speaker in (\d+) s, for (\d+) s/;
+
 
 /**
  * Gemini's tools and system prompt come from the robot (GET /tools): they are
@@ -56,6 +71,12 @@ export class GeminiLiveService {
   private callSeq = 0;
   private lastCallOf = new Map<string, number>();
   private lastSpokeAt = 0;  // when Gemini last sent speech (audio or text), ms
+  // Pupper's move, chosen and waiting for Gemini to say it; then the app starts the stamp (SELF_STAMP_MARK).
+  private autoFinish: { sentAt: number; timer: number; reply: string } | null = null;
+  private autoFinishRunning = false;
+  private stopCalls = 0;  // Gemini's stop calls (a stop during the app's stamp: its reply isn't passed on)
+  private micQuietUntil = 0;  // Pupper's song is playing: the mic sends silence until then (SONG_MARK), ms
+  private songTimer = 0;
 
   public robotBridge: RobotBridge;
 
@@ -251,7 +272,8 @@ export class GeminiLiveService {
     this.inputScriptProcessor.onaudioprocess = (e) => {
       if (!this.connected || !this.sessionPromise) return;
 
-      const inputData = e.inputBuffer.getChannelData(0);
+      const quiet = Date.now() < this.micQuietUntil;  // (Pupper's song: silence, not its lyrics)
+      const inputData = quiet ? new Float32Array(e.inputBuffer.length) : e.inputBuffer.getChannelData(0);
       const pcmBlob = createPcmBlob(inputData);
       
       this.sessionPromise.then(session => {
@@ -454,14 +476,28 @@ export class GeminiLiveService {
     if (message.toolCall) {
       // All of one message's replies go back together: sent one at a time, Gemini answered each, and said
       // the same thing twice when it started a game (new_game and pupper_move in one message, 2026-12-02).
-      const replies: { id?: string; name?: string; result: any }[] = [];
+      const replies: { id?: string; name?: string; result: any; held?: boolean }[] = [];
+      const seen = new Set<string>();
       for (const fc of message.toolCall.functionCalls ?? []) {
         const seq = ++this.callSeq;
         if (fc.name) this.lastCallOf.set(fc.name, seq);
         this.log('function', `Call: ${fc.name}(${JSON.stringify(fc.args)})`);
         let result: any = { success: true };
-        
-        try {
+        if (fc.name === 'stop') this.stopCalls++;
+        // The same game call twice in one message (new_game twice, 2026-12-02 18:27: the second was told "a game
+        // is already going" and Gemini said that instead of its opening line): only the first one goes to the robot.
+        const key = `${fc.name}:${JSON.stringify(Object.entries(fc.args ?? {}).sort())}`;
+        const twice = GAME_TOOLS.includes(fc.name ?? '') && seen.has(key);
+        seen.add(key);
+        if (twice) this.log('info', `Gemini called ${fc.name} twice at once: only the first one goes to the robot`);
+        const held = twice
+          ? { success: true, message: `Same ${fc.name} call twice at once: this one did nothing. Act only on the other`
+              + " one's reply, once." }
+          : this.beforeCall(fc.name ?? '', replies);
+
+        if (held) {
+          result = held;
+        } else try {
           // Helper args
           const args = fc.args as any;
 
@@ -491,6 +527,7 @@ export class GeminiLiveService {
         }
 
         this.log(result?.success === false ? 'error' : 'function', `Result: ${fc.name} -> ${result?.message ?? JSON.stringify(result)}`);
+        this.noticeSong(result);
         if (fc.id && this.cancelledCalls.has(fc.id)) {
           this.cancelledCalls.delete(fc.id);
           if (fc.name && this.lastCallOf.get(fc.name) !== seq) {
@@ -500,10 +537,12 @@ export class GeminiLiveService {
             const note = `[A note from Pupper's robot, not something the person said: don't answer it or mention it`
               + ` out loud.] Your ${fc.name} call was cut off when the person talked, but Pupper carried on and it has`
               + ` now finished. Its reply: ${JSON.stringify(result)}`;
+            const chose = this.selfStampReply([{ name: fc.name, result }]);
             this.sessionPromise.then(session => {
               if (!this.connected) return;
               try {
                 session.sendClientContent({ turns: [{ role: 'user', parts: [{ text: note }] }], turnComplete: true });
+                if (chose) this.armAutoFinish(String(chose.result.message));  // (its move: stamped once it's said)
               } catch (err) {
                 // Session may have closed between check and send
               }
@@ -511,7 +550,7 @@ export class GeminiLiveService {
           }
           continue;  // (Gemini ignores a reply to a call it cancelled)
         }
-        replies.push({ id: fc.id, name: fc.name, result });
+        replies.push({ id: fc.id, name: fc.name, result, held: !!held });
       }
       if (replies.length && this.connected && this.sessionPromise) {
         this.sessionPromise.then(session => {
@@ -521,12 +560,26 @@ export class GeminiLiveService {
               functionResponses: replies.map(r => ({ id: r.id, name: r.name, response: { result: r.result } })),
             });
             const last = replies[replies.length - 1];  // (an earlier reply's next call came in this same message)
-            this.watchGameReply(last.name ?? '', last.result);
+            const chosen = this.selfStampReply(replies);
+            if (chosen) this.armAutoFinish(String(chosen.result.message));
+            const watched = chosen ?? last;
+            this.watchGameReply(watched.name ?? '', watched.result);
           } catch (err) {
             // Session may have closed between check and send
           }
         });
       }
+    }
+
+    if (this.autoFinish && message.serverContent?.turnComplete && this.lastSpokeAt >= this.autoFinish.sentAt) {
+      const playing = this.audioContext ? Math.max(0, this.nextStartTime - this.audioContext.currentTime) : 0;
+      window.clearTimeout(this.autoFinish.timer);
+      this.autoFinish.timer = window.setTimeout(() => this.runAutoFinish(), playing * 1000 + AFTER_LINE_MS);
+    }
+    if (this.autoFinish && message.serverContent?.interrupted) {  // (the person talked over it: hear them out)
+      window.clearTimeout(this.autoFinish.timer);
+      this.autoFinish.sentAt = Date.now();
+      this.autoFinish.timer = window.setTimeout(() => this.runAutoFinish(), AUTO_FINISH_MAX_MS);
     }
 
     if (message.serverContent?.interrupted) {
@@ -540,6 +593,141 @@ export class GeminiLiveService {
         window.speechSynthesis.cancel();
       }
     }
+  }
+
+  /** The reply (not one the app held back) that chose Pupper's move for it to stamp by itself, if any. */
+  private selfStampReply(replies: { name?: string; result: any; held?: boolean }[]) {
+    return replies.find(r => !r.held && SELF_STAMP_TOOLS.includes(r.name ?? '')
+      && String(r.result?.message ?? '').includes(SELF_STAMP_MARK));
+  }
+
+  /** A reply that says Pupper's song is about to play: don't listen until it's over, then offer a rematch. */
+  private noticeSong(result: any) {
+    const m = SONG_MARK.exec(String(result?.message ?? ''));
+    if (!m) return;
+    const ms = (Number(m[1]) + Number(m[2])) * 1000 + 500;
+    this.micQuietUntil = Date.now() + ms;
+    this.log('info', `Pupper's song plays soon: not listening for ${Math.round(ms / 1000)} s`);
+    window.clearTimeout(this.songTimer);
+    this.songTimer = window.setTimeout(() => {
+      this.micQuietUntil = 0;
+      if (!this.connected || !this.sessionPromise) return;
+      this.log('info', "Pupper's song is over: listening again");
+      const message = "Pupper's song is over. Offer a rematch now, in one short line.";
+      const note = `[A note from Pupper's robot, not something the person said: don't answer it or mention it out`
+        + ` loud.] ${message}`;
+      this.sessionPromise.then(session => {
+        if (!this.connected) return;
+        try {
+          session.sendClientContent({ turns: [{ role: 'user', parts: [{ text: note }] }], turnComplete: true });
+          this.watchGameReply('finish_move', { message });
+        } catch (err) {
+          // Session may have closed between check and send
+        }
+      });
+    }, ms);
+  }
+
+  private armAutoFinish(reply: string) {
+    this.cancelAutoFinish();
+    this.autoFinish = {
+      sentAt: Date.now(), reply, timer: window.setTimeout(() => this.runAutoFinish(), AUTO_FINISH_MAX_MS),
+    };
+  }
+
+  private cancelAutoFinish() {
+    if (this.autoFinish) window.clearTimeout(this.autoFinish.timer);
+    this.autoFinish = null;
+  }
+
+  /** A call from Gemini while Pupper's move waits to be said, or while the app has it stamping. */
+  private beforeCall(name: string, earlier: { name?: string; result: any; held?: boolean }[] = []): any | null {
+    if (name === 'finish_move' && this.autoFinishRunning) {
+      return { success: true, message: "Pupper is already walking over to stamp your X. Don't call anything: when"
+        + " it's down, Pupper's robot sends you a note, and that's when you say you've made your move." };
+    }
+    // A call in this same message has just chosen Pupper's move (new_game and pupper_move at once, 2026-12-02):
+    // going ahead, Pupper would stamp before Gemini had said a word.
+    const chosen = this.selfStampReply(earlier);
+    if (chosen && (name === 'pupper_move' || name === 'finish_move')) {
+      this.log('info', `Gemini called ${name} along with ${chosen.name}, which chose Pupper's move already: holding it`);
+      return { success: true, message: `Nothing to do here: your ${chosen.name} reply has already chosen your move.`
+        + " Say now just the line that reply gives you, once, then stop talking without calling anything." };
+    }
+    if (!this.autoFinish) return null;
+    if (name === 'finish_move' || name === 'pupper_move') {
+      if (this.lastSpokeAt < this.autoFinish.sentAt) {
+        this.log('info', `Gemini called ${name} before saying its move: asking it to say the move first`);
+        return { success: true, message: "Pupper hasn't moved yet, and your move is already chosen. Say now just the"
+          + " line your last game reply gave you, once, then stop talking without calling anything: Pupper walks"
+          + " over and stamps by itself once you've said it, and Pupper's robot sends you a note when the X is"
+          + ` down. That reply: ${this.autoFinish.reply}` };
+      }
+      this.cancelAutoFinish();  // (it said its move, then called finish_move itself: that call stamps it)
+      return null;
+    }
+    if (!['game_status', 'robot_status', 'look_at_board'].includes(name)) this.cancelAutoFinish();
+    return null;
+  }
+
+  /** Pupper is walking over to stamp (the app's finish_move): a fun fact from the robot for Gemini to tell. */
+  private async tellFunFact() {
+    let fact: any;
+    try {
+      fact = await this.robotBridge.callTool('fun_fact', {});
+    } catch (e) {
+      return;
+    }
+    if (!fact?.success || !this.autoFinishRunning || !this.connected || !this.sessionPromise) return;
+    this.log('info', `While Pupper walks over: ${fact.message}`);
+    const note = `[A note from Pupper's robot, not something the person said: don't answer it or mention it out`
+      + ` loud.] Pupper is walking over to stamp your X now. ${fact.message} Don't say you've made your move yet:`
+      + ` Pupper's robot tells you when the X is down.`;
+    this.sessionPromise.then(session => {
+      if (!this.connected) return;
+      try {
+        session.sendClientContent({ turns: [{ role: 'user', parts: [{ text: note }] }], turnComplete: true });
+      } catch (err) {
+        // Session may have closed between check and send
+      }
+    });
+  }
+
+  /** Gemini has said Pupper's move (or it's been AUTO_FINISH_MAX_MS): stamp it, then pass the reply on. */
+  private async runAutoFinish() {
+    if (!this.autoFinish || !this.connected) return;
+    this.cancelAutoFinish();
+    this.autoFinishRunning = true;
+    const stopsAt = this.stopCalls;
+    this.log('function', 'Call (by the app, now that Gemini has said its move): finish_move({})');
+    let result: any;
+    try {
+      const stamped = this.robotBridge.callTool('finish_move', {});
+      this.tellFunFact();  // (the walk over takes ~20 s: a fun fact meanwhile)
+      result = await stamped;
+    } catch (e: any) {
+      result = { error: e.message };
+    } finally {
+      this.autoFinishRunning = false;
+    }
+    this.log(result?.success === false ? 'error' : 'function', `Result: finish_move -> ${result?.message ?? JSON.stringify(result)}`);
+    this.noticeSong(result);
+    if (!this.connected || !this.sessionPromise) return;
+    if (this.stopCalls !== stopsAt) {
+      this.log('info', "A stop came while Pupper was stamping: not passing finish_move's reply on");
+      return;
+    }
+    const note = `[A note from Pupper's robot, not something the person said: don't answer it or mention it out`
+      + ` loud.] Pupper's move is done. Its reply: ${result?.message ?? JSON.stringify(result)}`;
+    this.sessionPromise.then(session => {
+      if (!this.connected) return;
+      try {
+        session.sendClientContent({ turns: [{ role: 'user', parts: [{ text: note }] }], turnComplete: true });
+        this.watchGameReply('finish_move', result);
+      } catch (err) {
+        // Session may have closed between check and send
+      }
+    });
   }
 
   /**
@@ -602,6 +790,9 @@ export class GeminiLiveService {
    */
   private cleanup() {
     this.connected = false;
+    this.cancelAutoFinish();
+    window.clearTimeout(this.songTimer);
+    this.micQuietUntil = 0;
 
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();

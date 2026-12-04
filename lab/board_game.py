@@ -41,12 +41,14 @@ import math
 import logging
 import os
 import queue
+import random
 import sys
 import time
 from pathlib import Path
 
 from part3_follow import prepare_to_move
 from part4_tricks import play_policy_trick, play_trick
+from part5_interactive_action import interactive_action
 from basics import stand_up
 from robot_api import FELL_MESSAGE, LLM_CMD_RATE, LOCOMOTION, LOCOMOTION_CONTROLLER, WALK_READY_S, Result, Robot, with_note
 from tool_registry import Param, tool
@@ -2259,6 +2261,12 @@ def game_now() -> str:
         elif _pressed(game.pending):
             now = (f"You played {cell} (stamped). The person's turn: when they clearly say they've made their move"
                    " (\"done\", \"I made my move\"), call pupper_move")
+        elif _awaiting_stamp() and not _stopped_since_chosen():
+            # (Said "call finish_move now" here, beside a reply saying "don't call anything": at the start of a
+            # game Gemini went for the stamp before saying its move, then said it twice. 2026-12-02)
+            now = (f"You picked {cell}, not stamped yet. If you haven't said where you're going, say it now; then stop"
+                   " talking, without calling anything: Pupper stamps it by itself once you've said it, and Pupper's"
+                   " robot sends you a note when it's down. It isn't the person's turn yet: don't ask for their move")
         else:
             now = (f"call finish_move now: your X in {cell} isn't stamped yet, so it stamps it and waits. It isn't the"
                    " person's turn yet: don't ask for their move")
@@ -2316,8 +2324,31 @@ def _awaiting_stamp() -> bool:
             and stamping.get("cell") != game.pending)
 
 
-STAMP_AUTOSTART_S = 30.0  # a move chosen, and no finish_move this long after: stamp it anyway (Gemini lost its
-# place, and the app's reminder didn't bring it back), so Pupper doesn't stand on the board for ever
+# In pupper_move's reply: the app (web/services/geminiLive.ts, SELF_STAMP_MARK) looks for this to start the
+# stamp itself once Gemini has said the move. Change both together.
+SELF_STAMP = "Pupper walks over and stamps your X by itself as soon as you've said it"
+STAMP_AUTOSTART_S = 30.0  # a move chosen, and no finish_move this long after: stamp it anyway (the app didn't
+# start it: an old app page, say), so Pupper doesn't stand on the board for ever
+
+
+# When Pupper's latest move was chosen (to stamp once Gemini has said it), and the reply that told Gemini so
+_chosen = {"robot": None, "stops": 0, "reply": ""}
+
+
+def _stopped_since_chosen() -> bool:
+    """A stop since Pupper's move was chosen: then nothing stamps it by itself (the app and _autostart_later
+    both hold off), and finish_move has to be called."""
+    return _chosen["robot"] is not None and _chosen["robot"].stops != _chosen["stops"]
+
+
+def _await_stamp(robot: Robot, cell: int, reply: str) -> str:
+    """Pupper's move (game.pending) is chosen, not stamped: the app starts the stamp once Gemini has said it."""
+    # (Stamping from here, Pupper was on its way, or done, before Gemini spoke, and said "hands off while I
+    # stamp" after it had: 2026-12-02.) The last stamp's state is cleared, so this move doesn't read as stamped already.
+    stamping.update(cell=None, crouched=False, occupied=False, result=None)
+    _chosen.update(robot=robot, stops=robot.stops, reply=reply)
+    _autostart_later(robot, cell)
+    return reply
 
 
 def _autostart_later(robot: Robot, cell: int) -> None:
@@ -2349,12 +2380,25 @@ async def _back_off_if_stranded(robot: Robot) -> None:
     await back_to_rest(robot)  # (finds where it is with the belly camera; doesn't move if it can't tell)
 
 
+_starting = {"on": False}  # a new_game call is running (standing Pupper up, or reading the board)
+
+
 async def new_game(robot: Robot, first: str = "person", difficulty: str = "normal",
                    pupper_is: str = "X", fresh: bool = False, restart: bool = False) -> Result:
+    # A second new_game while the first is still going (Gemini calls again when the person talks over it): wait
+    # for the first, then answer this one the same way (_new_game repeats the reply that chose Pupper's move).
+    _stop_song()  # (a rematch: Pupper listens again)
+    t0 = time.monotonic()
+    while _starting["on"] and _turn_lock.locked() and time.monotonic() - t0 < 60.0:
+        await asyncio.sleep(0.1)
     if _turn_lock.locked():
         return _anchored(Result(False, BUSY))
     async with _turn_lock:
-        return _anchored(await _new_game(robot, first, difficulty, pupper_is, fresh, restart))
+        _starting["on"] = True
+        try:
+            return _anchored(await _new_game(robot, first, difficulty, pupper_is, fresh, restart))
+        finally:
+            _starting["on"] = False
 
 
 async def _new_game(robot: Robot, first: str = "person", difficulty: str = "normal",
@@ -2369,9 +2413,19 @@ async def _new_game(robot: Robot, first: str = "person", difficulty: str = "norm
                       " now. Carry on with this game, don't start another: once Pupper has backed off, ask the"
                       " person to make their move.")
     if game is not None and game.over is None and not restart and (game.pending is not None or game.last != "........."):
-        if game.pending is not None:
+        if _awaiting_stamp() and not _stopped_since_chosen() and _chosen["reply"]:
+            # (Gemini called new_game twice at once; the second, told "a game is already going: ask them to draw
+            # their O", said that instead of its opening line: 2026-12-02 18:27.) The same reply as the first.
+            log.info("new_game again before Pupper's move in %s was stamped: the same reply", ttt.cell_name(game.pending))
+            return Result(True, _chosen["reply"])
+        if game.pending is not None and game.pupper == "X" and not _pressed(game.pending):
+            state = f"Pupper picked {ttt.cell_name(game.pending)}, but its X isn't stamped there yet"
+        elif game.pending is not None and game.pupper == "X":
             state = (f"Pupper played {ttt.cell_name(game.pending)} and stamped its X there; it's the person's turn:"
                      " ask them to draw their O and say when they're done")
+        elif game.pending is not None:
+            state = (f"Pupper played {ttt.cell_name(game.pending)}: the person draws Pupper's O there, then makes"
+                     " their move")
         else:
             state = game.status(game.last)
         return Result(False, f"A game is already going ({state}). Carry on with it, don't start another. Only if"
@@ -2385,10 +2439,8 @@ async def _new_game(robot: Robot, first: str = "person", difficulty: str = "norm
     _belly_where["y"] = None  # (set down by hand for a new game: where it is, only its camera knows)
     if fresh:
         game = ttt.Game(pupper="X", first=first, difficulty=difficulty)
-        who = "Pupper goes first: call pupper_move now." if first == "pupper" else \
-            "The person goes first: ask them to draw an O and say when they're done."
-        return Result(True, f"New game ({difficulty}) on a fresh board: Pupper is X and stamps its moves; the"
-                      f" person is O. {who}")
+        return await _opening(robot, f"New game ({difficulty}) on a fresh board: Pupper is X and stamps its moves;"
+                              " the person is O.")
     board, why = await read_board(robot)
     if board is None:
         return Result(False, why)
@@ -2404,9 +2456,13 @@ async def _new_game(robot: Robot, first: str = "person", difficulty: str = "norm
     how = "stamps its moves" if stamps else "can only stamp X, so the person draws Pupper's O for it"
     if board == ".........":
         game = ttt.Game(pupper=me, first=first, difficulty=difficulty)
+        head = f"New game ({difficulty}): Pupper is {me} and {how}; the person is {them}."
+        if stamps:
+            res = await _opening(robot, head)
+            return Result(res.ok, res.message + note)
         who = "Pupper goes first: call pupper_move now." if first == "pupper" else \
             f"The person goes first: ask them to draw an {them} and say when they're done."
-        return Result(True, f"New game ({difficulty}): Pupper is {me} and {how}; the person is {them}. {who}{note}")
+        return Result(True, f"{head} {who}{note}")
     # A game already on the board: carry on from here.
     nx, no = board.count("X"), board.count("O")
     if abs(nx - no) > 1:
@@ -2426,6 +2482,29 @@ async def _new_game(robot: Robot, first: str = "person", difficulty: str = "norm
             f"It's the person's turn: ask them to draw their {them} and say when they're done.")
     return Result(True, describe(board) + f" Carrying on this game ({difficulty}): Pupper is {me} and {how};"
                   f" the person is {them}. {turn}")
+
+
+OPENING_PUPPER = "Okay, I'm going now! Hands off the board, I'll aim for {place}."
+OPENING_PERSON = "You go first! Draw your O, and tell me when you're done."
+
+
+async def _opening(robot: Robot, head: str) -> Result:
+    """A new game on an empty board, Pupper X: one set line to say. When Pupper goes first, its first move is
+    chosen here, and it stamps it once Gemini has said the line, as after pupper_move. (new_game, then
+    pupper_move, then the stamp: Gemini talked around each one and said its opening three ways, "I'll go first",
+    "I'm going first to mark a space, hands off", "I'm taking the center, hands off": 2026-12-01, game_sim.)"""
+    if game.first != "pupper":
+        return Result(True, f"{head} The person goes first. Say now exactly this, once, and nothing else:"
+                      f" \"{OPENING_PERSON}\" Then wait: only when they clearly say they've made their move, call"
+                      " pupper_move.")
+    await _back_off_if_stranded(robot)  # (a stop cut the last game's trip off: start from rest)
+    cell = ttt.choose(game.last, game.pupper, game.difficulty)  # (an empty board: no need to look)
+    game.pending = cell
+    line = OPENING_PUPPER.format(place=ttt.cell_name(cell))
+    return Result(True, _await_stamp(robot, cell, (
+        f"{head} Pupper goes first: its first move is {ttt.cell_name(cell)}. Say now exactly this, once, and nothing"
+        f" else: \"{line}\" Then stop talking, without calling anything (not pupper_move: this was it): {SELF_STAMP}."
+        " When it's down, Pupper's robot sends you a note, and that's when you tell the person you've made your move.")))
 
 
 async def pupper_move(robot: Robot, their_move: int | None = None, reread: bool = False) -> Result:
@@ -2522,10 +2601,10 @@ async def _pupper_move(robot: Robot, their_move: int | None, reread: bool = Fals
     # The move first, and say it now: Gemini talks while pupper_move works (20-30 s on Pupper) and guesses a
     # cell; told to say this reply's move, it corrects itself (2026-12-01, board/game_sim.py transcripts).
     place = ttt.cell_name(cell)
-    # Say the move now, then call finish_move. (Told to call finish_move first and talk while it ran, Gemini
-    # held its line until finish_move replied, ~30 s on, and said "hands off while I stamp" after it had:
-    # gemini-3.1-flash-live doesn't speak while a call runs, 2026-12-02. Ending its turn after the line
-    # without calling finish_move, as it sometimes does, the app reminds it: geminiLive.ts watchGameReply.)
+    # Say the move now, and that's all: the app starts the stamp (finish_move) once Gemini's line has played,
+    # and passes finish_move's reply on as a note (geminiLive.ts, SELF_STAMP_MARK). gemini-3.1-flash-live
+    # doesn't talk while a call runs, and doesn't talk between a reply and its next call: told to say the move
+    # and then call finish_move, it called it at once and said the move after the stamp (2026-12-02, 17:26).
     line = (f"in one or two short sentences what they played (if they did), why you're picking your spot (a few"
             f" words, from the reason above) and where you're going, by its place (never a number), for example"
             f" \"You took the middle left, so I'll block you: I'm going for {place}. Hands off the board while I"
@@ -2534,15 +2613,9 @@ async def _pupper_move(robot: Robot, their_move: int | None, reread: bool = Fals
     if game.pupper != "X":  # (carrying on a game where Pupper is O: its stamp only makes X)
         return Result(True, f"{head}Say {line} Pupper's stamp only makes X: ask the person to draw Pupper's O there,"
                       " then to make their move and say when they're done.")
-    move = (f"{head}Say now {line} Then, right after that line, call finish_move: Pupper stays put until you call"
-            " it, then it walks over, stamps your X and waits until it's down; its reply is when you tell the person"
-            " you've made your move.")
-    # Chosen, not stamped: finish_move starts the stamp, after Gemini has said the move. (Stamping from here,
-    # Pupper was on its way, or done, before Gemini spoke, and said "hands off while I stamp" after it had:
-    # 2026-12-02.) The last stamp's state is cleared, so this move doesn't read as stamped already.
-    stamping.update(cell=None, crouched=False, occupied=False, result=None)
-    _autostart_later(robot, cell)
-    return Result(True, move)
+    move = (f"{head}Say now {line} Then stop talking, without calling anything: {SELF_STAMP}. When it's down,"
+            " Pupper's robot sends you a note, and that's when you tell the person you've made your move.")
+    return Result(True, _await_stamp(robot, cell, move))  # chosen, not stamped: stamped after Gemini has said it
 
 
 async def _stamp_pending(robot: Robot, move: str = "") -> Result:
@@ -2563,22 +2636,89 @@ async def _stamp_pending(robot: Robot, move: str = "") -> Result:
 
 
 FINISH_WAIT_S = 150.0  # finish_move waits at most this long for a stamping job (its tries included)
-CELEBRATE_TRICK = "twerk"  # Pupper's winning stamp: it dances this, by itself, once it has backed off
+CELEBRATE_TRICK = "sit_stay_shake"  # Pupper's winning stamp: once it has backed off, it sits ...
+CELEBRATE_ACTION = "shake_right"  # ... and holds up a paw for a high five (it stays sitting; a new game stands it up)
+CELEBRATE_WAIT_S = 40.0  # a win waits this long at most for the back-off, so its line comes with the paw
+WIN_SONG = Path.home() / "tictctoe_song.mp3"  # played on Pupper's speaker when it wins (copied from the laptop)
+WIN_SONG_AFTER_S = 5  # it starts this long after the win reply: Gemini's "Woohoo, I won!" line comes first
+WIN_SONG_PLAY_S = 15  # then plays this long at most (fading out over the last WIN_SONG_FADE_S)
+WIN_SONG_FADE_S = 2
+# (The app stops listening while it plays: the laptop's mic would hear the lyrics as someone talking. It finds
+# the timing in the win reply, "Pupper's song plays on its speaker in N s, for M s": geminiLive.ts, SONG_MARK.)
+_song: dict = {"proc": None}
 
 
-async def _celebrate(robot: Robot) -> str:
-    """Pupper won: queue its dance (it plays after the stamping job has backed off), and tell Gemini what to
-    say. The robot queues it, not Gemini: a call Gemini should make after speaking sometimes never comes."""
+async def _song_seconds() -> int:
+    """How long WIN_SONG plays, whole seconds rounded up (0 if it can't tell)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1",
+            str(WIN_SONG), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), 5.0)
+        return math.ceil(float(out.decode().strip()))
+    except (OSError, ValueError, asyncio.TimeoutError):
+        return 0
+
+
+def _stop_song() -> None:
+    proc = _song["proc"]
+    if proc is not None and proc.returncode is None:
+        proc.terminate()
+    _song["proc"] = None
+
+
+def _play_song_later(robot: Robot, stops: int) -> None:
+    """WIN_SONG on Pupper's speaker, WIN_SONG_AFTER_S from now; a stop (or a new game) ends it."""
+    async def later():
+        await asyncio.sleep(WIN_SONG_AFTER_S)
+        if robot.stops != stops:
+            return
+        _stop_song()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffplay", "-nodisp", "-autoexit", "-loglevel", "error", "-t", str(WIN_SONG_PLAY_S),
+                "-af", f"afade=t=out:st={WIN_SONG_PLAY_S - WIN_SONG_FADE_S}:d={WIN_SONG_FADE_S}", str(WIN_SONG),
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        except OSError as e:
+            log.warning("win song: %s", e)
+            return
+        _song["proc"] = proc
+        while proc.returncode is None:
+            if robot.stops != stops:
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), 0.5)
+            except asyncio.TimeoutError:
+                pass
+
+    asyncio.get_running_loop().create_task(later())
+
+
+async def _celebrate(robot: Robot, stops: int) -> str:
+    """Pupper won: once it has backed off, sit and hold up a paw for a high five, and tell Gemini what to say
+    (its reply comes then, so "give me a high five" lands with the paw). The robot queues it, not Gemini: a
+    call Gemini should make after speaking sometimes never comes."""
     plain = "Celebrate, then offer a rematch."
-    if CELEBRATE_TRICK not in robot.tricks:
+    waited = 0.0
+    while _stamping_now(robot) and waited < CELEBRATE_WAIT_S:  # (still backing off the board)
+        await asyncio.sleep(0.5)
+        waited += 0.5
+    if robot.stops != stops or CELEBRATE_TRICK not in robot.tricks:  # (a stop: no sitting down by itself)
         return plain
     res = await play_trick(robot, CELEBRATE_TRICK)
+    if res.ok:
+        res = await interactive_action(robot, CELEBRATE_ACTION)
     if not res.ok:
-        log.warning("celebration %s: %s", CELEBRATE_TRICK, res.message)
+        log.warning("celebration %s %s: %s", CELEBRATE_TRICK, CELEBRATE_ACTION, res.message)
         return plain
-    return ("Pupper does its celebration dance by itself as soon as it has backed off: don't call a trick. Say now,"
-            " in one or two short lines: \"Three in a row, I win! Let me show you my celebratory dance!\", then offer"
-            " a rematch.")
+    high_five = ("Pupper is sitting down and holding up its paw for a high five, by itself, right now: don't call a"
+                 " trick. Say now, in one short line: \"Woohoo, I won! Give me a high five!\"")
+    song_s = min(await _song_seconds(), WIN_SONG_PLAY_S) if WIN_SONG.exists() else 0
+    if not song_s:
+        return f"{high_five}, then offer a rematch."
+    _play_song_later(robot, stops)
+    return (f"{high_five} and nothing more: Pupper's song plays on its speaker in {WIN_SONG_AFTER_S} s, for {song_s} s."
+            " Don't talk over it: when it's over, Pupper's robot tells you, and then you offer a rematch.")
 
 
 async def finish_move(robot: Robot) -> Result:
@@ -2598,6 +2738,7 @@ async def _finish_move(robot: Robot) -> Result:
         return Result(True, "There's no stamp to finish right now; game_state says what's next.")
     cell = game.pending
     place = ttt.cell_name(cell)
+    stops = robot.stops
     if _finished["game"] is game and _finished["cell"] == cell and not _stamping_now(robot):
         # (2026-12-02: after a read that missed the person's O, Gemini called finish_move, got this move's
         # "I made my move" line again, said it, and lost the game's thread)
@@ -2614,6 +2755,9 @@ async def _finish_move(robot: Robot) -> Result:
             waited += 0.5
         if _pressed(cell):
             break
+        if robot.stops != stops:  # (the app calls finish_move itself and waits here; a stop means stay put)
+            return Result(False, f"Stopped before your X in {place} went down: Pupper stays put. When they say to"
+                          " carry on, call finish_move (it walks Pupper back off the board first).")
         if _stamping_now(robot) and not _pressed(cell):
             return Result(False, f"Still stamping your X in {place}: say it's nearly done, then call finish_move again.")
         if stamping.get("occupied") and stamping.get("cell") == cell:
@@ -2636,7 +2780,7 @@ async def _finish_move(robot: Robot) -> Result:
         game.accept(after)
         game.status(after)
     if ttt.winner(after):
-        return Result(True, f"Your X is stamped in {place}, and that wins the game! {await _celebrate(robot)}")
+        return Result(True, f"Your X is stamped in {place}, and that wins the game! {await _celebrate(robot, stops)}")
     if "." not in after:
         return Result(True, f"Your X is stamped in {place}, and the board is full: it's a stalemate. Offer a rematch.")
     return Result(True, f"Your X is stamped in {place}, and you're walking back now. Say now, in one short line: \"I made"
@@ -2649,7 +2793,9 @@ async def _finish_move(robot: Robot) -> Result:
     "new_game",
     "Start a tic-tac-toe game on the printed board, or carry on one already drawn"
     " on it. Pupper stands up first. On an empty board: Pupper is X and stamps its"
-    " moves; ask who goes first, unless they said. On a board with marks already:"
+    " moves; ask who goes first, unless they said, then call it as soon as they answer,"
+    " without saying anything first: its reply gives you the one line to say (when"
+    " Pupper goes first, that line is its first move). On a board with marks already:"
     " ask which mark is Pupper's (pupper_is) unless they said, and, only if there"
     " are as many X as O, whose turn it is (first).",
     first=Param("string", "Who moves first: pupper when the person says you (Pupper) go first, person when"
@@ -2671,12 +2817,55 @@ async def new_game_tool(robot: Robot, first: str = "person", difficulty: str = "
 
 @tool(
     "finish_move",
-    "Call it right after you've said where you're going (pupper_move's reply): Pupper walks over, stamps its"
-    " X and backs off (up to a minute or so; it stamps again itself if a try gives up), then it says it's the"
-    " person's turn. Never call it twice for one move." + " Moves Pupper; stop cancels it.",
+    "Pupper stamps its move by itself once you've said where you're going (pupper_move's reply), so you don't"
+    " call this for that. Call it only when a reply or game_state tells you to (after a stop, or when the stamp"
+    " didn't go down): Pupper walks over, stamps its X and backs off (up to a minute or so), then it says it's"
+    " the person's turn. Never call it twice for one move." + " Moves Pupper; stop cancels it.",
 )
 async def finish_move_tool(robot: Robot) -> Result:
     return await finish_move(robot)
+
+
+# Told while Pupper walks over to stamp (the app asks for one: geminiLive.ts, tellFunFact), or when the person
+# asks. Each game goes through them all, in a shuffled order, before any comes round again.
+# (A fact, and how to say it when not just "in your own words". The accent one: told "Say this one in your best
+# British accent!" at the end of the fact, Gemini said it in its own voice, 2026-12-02; it gets the exact line
+# to say now, and the prompt says it does voices.)
+BRITISH = ("Start the way you start every fun fact, in your own voice (\"Here's a fun fact!\"). Then say this exact"
+           " line, the whole of it, in a strong, posh British accent, like a proper English butler, and go back to"
+           " your own voice after: \"In Britain, old chap, they call it Noughts and Crosses! Jolly good!\"")
+FUN_FACTS = [
+    ("Tic-tac-toe is over 3,000 years old: people played games like it in ancient Egypt!", ""),
+    ("In Britain, tic-tac-toe is called Noughts and Crosses.", BRITISH),
+    ("There are over 200 thousand different ways a game of tic-tac-toe can be played.", ""),
+    ("Tic-tac-toe can be played on a giant board, with people standing in for the Xs and Os!", ""),
+    ("Tic-tac-toe is often used to teach beginners the basics of artificial intelligence.", ""),
+]
+_facts_left: list[tuple[str, str]] = []
+_last_fact: dict = {"fact": None}
+
+
+def _next_fact() -> tuple[str, str]:
+    if not _facts_left:
+        _facts_left.extend(random.sample(FUN_FACTS, len(FUN_FACTS)))
+        if len(_facts_left) > 1 and _facts_left[-1] == _last_fact["fact"]:  # (not the same one twice running)
+            _facts_left[0], _facts_left[-1] = _facts_left[-1], _facts_left[0]
+    _last_fact["fact"] = _facts_left.pop()
+    return _last_fact["fact"]
+
+
+@tool(
+    "fun_fact",
+    "A tic-tac-toe fun fact to tell the person, a different one each time. Nothing moves and it's instant."
+    " Pupper's robot sends you one by itself while Pupper walks over to stamp; call this only when the person"
+    " asks for a fun fact.",
+)
+async def fun_fact_tool(robot: Robot) -> Result:
+    fact, how = _next_fact()
+    if how:
+        return Result(True, f"Tell the person this fun fact: {fact} {how}")
+    return Result(True, f"Tell the person this fun fact, in your own words, in one or two short, excited sentences:"
+                  f" {fact}")
 
 
 @tool(
@@ -2705,11 +2894,11 @@ async def look_at_board_tool(robot: Robot) -> Result:
     "pupper_move",
     "Call it only when the person clearly says they've made their move (\"done\", \"I made my"
     " move\", \"I took my turn\", \"your turn\") or names the cell they played, before saying"
-    " anything (or right after new_game if Pupper goes first). \"Okay\", \"yes\", \"nice\" or chat"
+    " anything (when Pupper goes first, new_game picks its first move: no call). \"Okay\", \"yes\", \"nice\" or chat"
     " aren't a move: keep waiting (it walks Pupper onto the board). It reads the"
     " board itself (no look_at_board first),"
-    " checks the game, says what they played and picks Pupper's move (finish_move"
-    " then stamps it, once you've said where you're going), or says the game is over. It walks onto the board to read it first: up to a"
+    " checks the game, says what they played and picks Pupper's move (Pupper"
+    " stamps it by itself once you've said where you're going), or says the game is over. It walks onto the board to read it first: up to a"
     " minute, so never call it again while waiting for its reply. When it can't"
     " go on, its reply says what to ask or do: do that, then call it again." + " Moves Pupper; stop cancels it.",
     their_move=Param("number", "The cell the person says they just played, 1-9 as seen from Pupper's side:"

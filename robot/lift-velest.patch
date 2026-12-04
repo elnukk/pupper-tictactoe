@@ -1,0 +1,568 @@
+diff --git a/download_policy.py b/download_policy.py
+index 064a394..11fa52c 100755
+--- a/download_policy.py
++++ b/download_policy.py
+@@ -198,11 +198,29 @@ def validate(path: Path) -> dict:
+       )
+     has_gait_component = "gait_reference" in seen
+ 
++  est = policy.get("velocity_estimator")
++  extra = 0
++  if est is not None:
++    extra = est.get("output_size", 0)
++    hist_size = (history or 0) * frame
++    index = est.get("input_index", [])
++    if len(index) != est.get("in_shape", [None, -1])[1]:
++      problems.append("velocity_estimator: input_index length != its in_shape")
++    if any(not 0 <= i < hist_size for i in index):
++      problems.append("velocity_estimator: input_index outside the observation history")
++    if est.get("actor_columns") != [hist_size, hist_size + extra]:
++      problems.append(
++        f"velocity_estimator: actor_columns {est.get('actor_columns')} != "
++        f"[{hist_size}, {hist_size + extra}]"
++      )
++    if est.get("layers") and est["layers"][-1]["shape"][1] != extra:
++      problems.append("velocity_estimator: last layer width != output_size")
+   if history is None:
+     problems.append("missing observation_history")
+-  elif history * frame != in_dim:
++  elif history * frame + extra != in_dim:
+     problems.append(
+-      f"observation_history ({history}) * single_observation_size ({frame}) != in_shape ({in_dim})"
++      f"observation_history ({history}) * single_observation_size ({frame})"
++      f"{f' + estimate ({extra})' if extra else ''} != in_shape ({in_dim})"
+     )
+   for key in ("default_joint_pos", "joint_lower_limits", "joint_upper_limits"):
+     if key not in policy:
+@@ -341,6 +359,18 @@ def validate(path: Path) -> dict:
+   if clip is not None:
+     bounds = ", ".join(f"{axis} [{lo}, {hi}]" for axis, (lo, hi) in sorted(clip.items()))
+     print(f"  command clip:        {bounds}")
++  shaping = policy.get("command_shaping")
++  if shaping is not None:
++    print(
++      f"  command shaping:     planar speed <= {shaping.get('max_lin_speed')} m/s, deadzone "
++      f"{shaping.get('lin_deadzone')} m/s / {shaping.get('yaw_deadzone')} rad/s"
++    )
++  if est is not None:
++    print(
++      f"  velocity estimator:  {len(est.get('input_index', []))} inputs "
++      f"({est.get('frames')} frames from frame {est.get('frame_offset')}) -> "
++      f"{est.get('output_size')} appended to the actor input"
++    )
+   hold = policy.get("heading_hold")
+   if hold is not None:
+     print(
+diff --git a/install.py b/install.py
+index 841fb09..bae7d0e 100755
+--- a/install.py
++++ b/install.py
+@@ -52,6 +52,11 @@ def file_mappings(monorepo: Path) -> list[tuple[Path, Path, str]]:
+       pkg / "include" / "neural_controller" / "command_filter.hpp",
+       "Command clip + IMU-yaw heading hold (from the policy JSON)",
+     ),
++    (
++      REPO / "src" / "velocity_estimator.hpp",
++      pkg / "include" / "neural_controller" / "velocity_estimator.hpp",
++      "Velocity estimator block parser (new header, shared with the test)",
++    ),
+     (
+       REPO / "src" / "trick_motion.hpp",
+       pkg / "include" / "neural_controller" / "trick_motion.hpp",
+diff --git a/src/command_filter.hpp b/src/command_filter.hpp
+index 1c481c0..4bd78fb 100644
+--- a/src/command_filter.hpp
++++ b/src/command_filter.hpp
+@@ -71,6 +71,40 @@ struct CommandClip {
+   }
+ };
+ 
++/**
++ * Planar-speed cap and deadzones from the "command_shaping" block
++ * (LiftVelEst policies). Applied to the raw teleop command first, before
++ * CommandClip, in the same order as training (mjlab
++ * pupper_gait/mdp/low_speed.py apply_command_shaping): the planar speed is
++ * scaled down to max_lin_speed; a planar speed (measured before the cap)
++ * below lin_deadzone becomes zero; |wz| below yaw_deadzone becomes zero.
++ */
++struct CommandShaping {
++  bool enabled = false;
++  double max_lin_speed = std::numeric_limits<double>::infinity();
++  double lin_deadzone = 0.0;
++  double yaw_deadzone = 0.0;
++
++  void apply(double &vx, double &vy, double &wz) const {
++    if (!enabled) {
++      return;
++    }
++    const double speed = std::sqrt(vx * vx + vy * vy);
++    if (speed > max_lin_speed) {
++      const double s = max_lin_speed / speed;
++      vx *= s;
++      vy *= s;
++    }
++    if (speed < lin_deadzone) {
++      vx = 0.0;
++      vy = 0.0;
++    }
++    if (std::abs(wz) < yaw_deadzone) {
++      wz = 0.0;
++    }
++  }
++};
++
+ struct HeadingHold {
+   bool enabled = false;
+   double kp = 0.0;
+@@ -134,6 +168,18 @@ inline void parse_command_clip(const Json &block, CommandClip &clip) {
+   clip.enabled = true;
+ }
+ 
++/** Fill a CommandShaping from the "command_shaping" block of a deploy JSON. */
++template <typename Json>
++inline void parse_command_shaping(const Json &block, CommandShaping &shaping) {
++  shaping.max_lin_speed = block.value("max_lin_speed", std::numeric_limits<double>::infinity());
++  shaping.lin_deadzone = block.value("lin_deadzone", 0.0);
++  shaping.yaw_deadzone = block.value("yaw_deadzone", 0.0);
++  if (shaping.max_lin_speed <= 0.0 || shaping.lin_deadzone < 0.0 || shaping.yaw_deadzone < 0.0) {
++    throw std::runtime_error("command_shaping has a non-positive cap or negative deadzone");
++  }
++  shaping.enabled = true;
++}
++
+ /** Fill a HeadingHold from the "heading_hold" block of a deploy JSON. */
+ template <typename Json>
+ inline void parse_heading_hold(const Json &block, HeadingHold &hold) {
+diff --git a/src/neural_controller.cpp b/src/neural_controller.cpp
+index 1dc95fc..34817ad 100644
+--- a/src/neural_controller.cpp
++++ b/src/neural_controller.cpp
+@@ -255,6 +255,16 @@ controller_interface::CallbackReturn NeuralController::on_init() {
+                   command_clip_.vy_hi, command_clip_.wz_lo, command_clip_.wz_hi);
+     }
+ 
++    // Planar-speed cap + deadzones (LiftVelEst policies), applied before the clip.
++    command_shaping_ = CommandShaping{};
++    if (j.find("command_shaping") != j.end()) {
++      parse_command_shaping(j["command_shaping"], command_shaping_);
++      RCLCPP_INFO(get_node()->get_logger(),
++                  "Command shaping: planar speed <= %.3f m/s, deadzone %.3f m/s / %.3f rad/s",
++                  command_shaping_.max_lin_speed, command_shaping_.lin_deadzone,
++                  command_shaping_.yaw_deadzone);
++    }
++
+     // IMU-yaw heading hold: the policy trained against this closed-loop yaw
+     // command profile, so the same loop must run here. Default ON for gait
+     // policies (kp 1.0, validated on frozen checkpoints -- the correction needs
+@@ -286,8 +296,29 @@ controller_interface::CallbackReturn NeuralController::on_init() {
+                   heading_hold_.walk_threshold);
+     }
+ 
++    // Co-trained velocity estimator: a second small net whose output is
++    // appended to the actor input after the history.
++    const int history_size = params_.observation_history * single_observation_size_;
++    estimator_ = VelocityEstimatorSpec{};
++    estimator_model_.reset();
++    if (j.find("velocity_estimator") != j.end()) {
++      // Throws (and is caught below) if the block is malformed.
++      parse_velocity_estimator(j["velocity_estimator"], history_size,
++                               static_cast<int>(j["in_shape"].at(1)), estimator_);
++      estimator_model_ = RTNeural::json_parser::parseJson<float>(j["velocity_estimator"], true);
++      estimator_input_.assign(estimator_.input_index.size(), 0.0f);
++      actor_input_.assign(history_size + estimator_.output_size, 0.0f);
++      RCLCPP_INFO(get_node()->get_logger(),
++                  "Velocity estimator: %zu inputs (%d frames from frame %d), %d outputs at "
++                  "actor columns %d..%d",
++                  estimator_.input_index.size(), estimator_.frames, estimator_.frame_offset,
++                  estimator_.output_size, estimator_.actor_lo,
++                  estimator_.actor_lo + estimator_.output_size - 1);
++    }
++    const int expected_in = history_size + (estimator_.enabled ? estimator_.output_size : 0);
++
+     // Check that the observation history is consistent with the model input shape
+-    if (j["in_shape"].at(1) != params_.observation_history * single_observation_size_) {
++    if (j["in_shape"].at(1) != expected_in) {
+       RCLCPP_ERROR(get_node()->get_logger(),
+                    "observation_history (%ld) * single_observation_size (%d) != in_shape (%d)",
+                    params_.observation_history, single_observation_size_,
+@@ -535,6 +566,11 @@ controller_interface::CallbackReturn NeuralController::on_activate(
+   rt_observation_publisher_ =
+       std::make_shared<realtime_tools::RealtimePublisher<ObservationMsg>>(observation_publisher_);
+ 
++  velocity_estimate_publisher_ = get_node()->create_publisher<ActionMsg>(
++      "~/velocity_estimate", rclcpp::SystemDefaultsQoS());
++  rt_velocity_estimate_publisher_ =
++      std::make_shared<realtime_tools::RealtimePublisher<ActionMsg>>(velocity_estimate_publisher_);
++
+   // Create IMU latency publishers
+   imu_latency_publisher_ = get_node()->create_publisher<std_msgs::msg::Float32>(
+       "~/imu_latency_seconds", rclcpp::SystemDefaultsQoS());
+@@ -649,6 +685,7 @@ controller_interface::return_type NeuralController::update(const rclcpp::Time &t
+   // reference see, matching the command the policy trained on. The heading
+   // hold may additionally replace cmd_yaw once the IMU is read below.
+   double cmd_vx = cmd_x_vel_, cmd_vy = cmd_y_vel_, cmd_yaw_raw = cmd_yaw_vel_;
++  command_shaping_.apply(cmd_vx, cmd_vy, cmd_yaw_raw);
+   command_clip_.apply(cmd_vx, cmd_vy, cmd_yaw_raw);
+   // Per-instance speed caps on top of the policy's own bounds, e.g. the
+   // walk-only slot's asymmetric forward/backward limits.
+@@ -1081,8 +1118,24 @@ controller_interface::return_type NeuralController::update(const rclcpp::Time &t
+   // Measure the time before policy inference
+   auto start_time = std::chrono::high_resolution_clock::now();
+ 
+-  // Perform policy inference
+-  model_->forward(observation_.data());
++  // Perform policy inference. With a velocity estimator, the estimator reads
++  // the (clipped) history first and its output is appended to the actor input.
++  const float *model_input = observation_.data();
++  if (estimator_.enabled) {
++    estimator_.gather(observation_.data(), estimator_input_.data());
++    estimator_model_->forward(estimator_input_.data());
++    const float *estimate = estimator_model_->getOutputs();
++    std::copy(observation_.begin(), observation_.end(), actor_input_.begin());
++    std::copy(estimate, estimate + estimator_.output_size,
++              actor_input_.begin() + estimator_.actor_lo);
++    if (rt_velocity_estimate_publisher_->trylock()) {
++      rt_velocity_estimate_publisher_->msg_.data.assign(estimate,
++                                                        estimate + estimator_.output_size);
++      rt_velocity_estimate_publisher_->unlockAndPublish();
++    }
++    model_input = actor_input_.data();
++  }
++  model_->forward(model_input);
+ 
+   // Measure the time after policy inference
+   auto end_time = std::chrono::high_resolution_clock::now();
+diff --git a/src/neural_controller.hpp b/src/neural_controller.hpp
+index 3d0d141..470f96f 100644
+--- a/src/neural_controller.hpp
++++ b/src/neural_controller.hpp
+@@ -29,6 +29,7 @@
+ #include "neural_controller/gait_reference_json.hpp"
+ #include "neural_controller/obs_spec.hpp"
+ #include "neural_controller/trick_motion.hpp"
++#include "neural_controller/velocity_estimator.hpp"
+ // auto-generated by generate_parameter_library
+ // Prefer the namespaced header. Newer generate_parameter_library releases also
+ // emit a deprecated top-level "neural_controller_parameters.hpp" by concatenating
+@@ -141,6 +142,16 @@ class NeuralController : public controller_interface::ControllerInterface {
+ 
+   std::shared_ptr<RTNeural::Model<float>> model_;
+ 
++  // Co-trained velocity estimator ("velocity_estimator" block), if the policy
++  // has one: its own small RTNeural net reading the observation history, whose
++  // output is appended to the actor input (see velocity_estimator.hpp).
++  std::shared_ptr<RTNeural::Model<float>> estimator_model_;
++  VelocityEstimatorSpec estimator_;
++  std::vector<float> estimator_input_ = {};
++  std::vector<float> actor_input_ = {};
++  // Planar-speed cap + deadzones ("command_shaping" block).
++  CommandShaping command_shaping_;
++
+   std::shared_ptr<ParamListener> param_listener_;
+   Params params_;
+ 
+@@ -213,6 +224,11 @@ class NeuralController : public controller_interface::ControllerInterface {
+       nullptr;
+   rclcpp::Publisher<ObservationMsg>::SharedPtr observation_publisher_ = nullptr;
+ 
++  // Velocity estimate (body-frame vx, vy, vz), for logging next to mocap/odometry
++  std::shared_ptr<realtime_tools::RealtimePublisher<ActionMsg>> rt_velocity_estimate_publisher_ =
++      nullptr;
++  rclcpp::Publisher<ActionMsg>::SharedPtr velocity_estimate_publisher_ = nullptr;
++
+   // IMU latency
+   std::shared_ptr<realtime_tools::RealtimePublisher<std_msgs::msg::Float32>>
+       rt_imu_latency_publisher_ = nullptr;
+diff --git a/src/velocity_estimator.hpp b/src/velocity_estimator.hpp
+new file mode 100644
+index 0000000..4467d2d
+--- /dev/null
++++ b/src/velocity_estimator.hpp
+@@ -0,0 +1,87 @@
++#pragma once
++
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace neural_controller {
++
++/**
++ * Co-trained base-velocity estimator, from the policy JSON's
++ * "velocity_estimator" block (mjlab LiftVelEst policies, see
++ * mjlab/tasks/pupper/rl/velocity_estimator.py).
++ *
++ * The estimator is a small MLP (its own RTNeural model, the block's
++ * in_shape + layers) that reads entries of the policy's observation history
++ * that the controller already keeps -- no extra buffers. Each control step:
++ *
++ *   1. gather  estimator_input[i] = observation[input_index[i]]  (newest-first
++ *      history, after the newest frame is filled and clipped);
++ *   2. run the estimator (body-frame vx, vy, vz in m/s);
++ *   3. actor input = [observation history, estimate], with the estimate at
++ *      actor_columns = [history size, history size + output_size).
++ *
++ * This header holds the block's index bookkeeping so the host test can check
++ * it without ROS; the networks themselves run through RTNeural.
++ */
++struct VelocityEstimatorSpec {
++  bool enabled = false;
++  std::vector<int> input_index;
++  int output_size = 0;
++  int actor_lo = 0;
++  int frames = 0;
++  int frame_offset = 0;
++
++  /** Fill ``input`` from the newest-first history. */
++  void gather(const float *history, float *input) const {
++    for (std::size_t i = 0; i < input_index.size(); i++) {
++      input[i] = history[input_index[i]];
++    }
++  }
++};
++
++/**
++ * Parse and validate the block against the history the controller keeps
++ * (``history_size`` = observation_history * single_observation_size) and the
++ * actor's declared input width. Throws on any mismatch: a wrong index would
++ * feed the estimator garbage silently.
++ */
++template <typename Json>
++inline void parse_velocity_estimator(const Json &block, int history_size, int actor_in,
++                                     VelocityEstimatorSpec &spec) {
++  spec.input_index = block.at("input_index").template get<std::vector<int>>();
++  spec.output_size = block.at("output_size");
++  spec.actor_lo = block.at("actor_columns").at(0);
++  const int actor_hi = block.at("actor_columns").at(1);
++  spec.frames = block.value("frames", 0);
++  spec.frame_offset = block.value("frame_offset", 0);
++  const int est_in = block.at("in_shape").at(1);
++  if (static_cast<int>(spec.input_index.size()) != est_in) {
++    throw std::runtime_error("velocity_estimator: input_index has " +
++                             std::to_string(spec.input_index.size()) +
++                             " entries but in_shape is " + std::to_string(est_in));
++  }
++  for (int idx : spec.input_index) {
++    if (idx < 0 || idx >= history_size) {
++      throw std::runtime_error("velocity_estimator: input_index " + std::to_string(idx) +
++                               " outside the history (" + std::to_string(history_size) + ")");
++    }
++  }
++  if (spec.actor_lo != history_size || actor_hi - spec.actor_lo != spec.output_size) {
++    throw std::runtime_error("velocity_estimator: actor_columns [" +
++                             std::to_string(spec.actor_lo) + ", " + std::to_string(actor_hi) +
++                             ") must be [history, history + output_size)");
++  }
++  if (actor_in != history_size + spec.output_size) {
++    throw std::runtime_error("velocity_estimator: actor in_shape " + std::to_string(actor_in) +
++                             " != history " + std::to_string(history_size) + " + estimate " +
++                             std::to_string(spec.output_size));
++  }
++  const auto &layers = block.at("layers");
++  if (layers.empty() || static_cast<int>(layers.back().at("shape").at(1)) != spec.output_size) {
++    throw std::runtime_error("velocity_estimator: last layer width != output_size");
++  }
++  spec.enabled = true;
++}
++
++}  // namespace neural_controller
+diff --git a/test/make_velest_golden.py b/test/make_velest_golden.py
+new file mode 100755
+index 0000000..8d09482
+--- /dev/null
++++ b/test/make_velest_golden.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++"""Write test/velest_golden.json for test_velocity_estimator.cpp.
++
++Takes a policy JSON with a velocity_estimator block (e.g. a LiftVelEst run's
++policy.json), draws random newest-first observation histories, and records
++the estimator outputs and actions from a float64 NumPy forward pass -- the
++same arithmetic as mjlab's json_forward_velest, which the training-side
++export already checks against the live torch actor. The C++ test then checks
++RTNeural + the controller's gather/append against these numbers.
++
++  python3 test/make_velest_golden.py policies/test_policy.json
++"""
++
++import argparse
++import json
++from pathlib import Path
++
++import numpy as np
++
++
++def dense_forward(model: dict, x: np.ndarray) -> np.ndarray:
++  a = np.asarray(x, dtype=np.float64)
++  for layer in model["layers"]:
++    w = np.asarray(layer["weights"][0], dtype=np.float64)
++    b = np.asarray(layer["weights"][1], dtype=np.float64)
++    a = a @ w + b
++    if layer["activation"] == "elu":
++      a = np.where(a > 0.0, a, np.exp(a) - 1.0)
++    elif layer["activation"] not in ("", "linear"):
++      raise ValueError(layer["activation"])
++  return a
++
++
++def main() -> None:
++  ap = argparse.ArgumentParser(description=__doc__)
++  ap.add_argument("policy", type=Path)
++  ap.add_argument("--out", type=Path, default=Path(__file__).with_name("velest_golden.json"))
++  ap.add_argument("-n", type=int, default=16)
++  args = ap.parse_args()
++  policy = json.loads(args.policy.read_text())
++  est = policy["velocity_estimator"]
++  hist = policy["observation_history"] * policy["single_observation_size"]
++  rng = np.random.default_rng(0)
++  # float32 inputs, as the controller holds them.
++  x = rng.normal(0.0, 0.5, (args.n, hist)).astype(np.float32).astype(np.float64)
++  e = dense_forward(est, x[:, est["input_index"]])
++  a = dense_forward(policy, np.concatenate([x, e], axis=1))
++  args.out.write_text(
++    json.dumps(
++      {"policy": policy, "inputs": x.tolist(), "estimates": e.tolist(), "actions": a.tolist()}
++    )
++  )
++  print(f"wrote {args.out} ({args.n} samples)")
++
++
++if __name__ == "__main__":
++  main()
+diff --git a/test/run_host_test.sh b/test/run_host_test.sh
+index 8d0ea3b..14a5d39 100755
+--- a/test/run_host_test.sh
++++ b/test/run_host_test.sh
+@@ -22,6 +22,7 @@ trap 'rm -rf "$BUILD"' EXIT
+ mkdir -p "$BUILD/include/neural_controller"
+ cp "$REPO/src/gait_reference.hpp" "$REPO/src/gait_reference_json.hpp" \
+   "$REPO/src/command_filter.hpp" "$REPO/src/obs_spec.hpp" "$REPO/src/trick_motion.hpp" \
++  "$REPO/src/velocity_estimator.hpp" \
+   "$BUILD/include/neural_controller/"
+ 
+ g++ -std=c++17 -O2 -Wall -Wextra \
+@@ -38,6 +39,21 @@ g++ -std=c++17 -O2 -Wall -Wextra \
+   -DTRICK_GOLDEN_JSON="\"$HERE/trick_golden.json\"" \
+   -o "$BUILD/test_trick_motion" "$HERE/test_trick_motion.cpp"
+ 
++# Velocity estimator + command shaping. The estimator half needs RTNeural
++# (header-only STL backend here) and a golden file from a real policy
++# (test/make_velest_golden.py); without the golden file only the shaping
++# checks run.
++RTNEURAL_DIR="${RTNEURAL_DIR:-$HOME/projects/pupperv3-monorepo/ros2_ws/src/neural_controller/modules/RTNeural}"
++VELEST_DEFS=()
++if [[ -f "$HERE/velest_golden.json" ]]; then
++  VELEST_DEFS=(-DVELEST_GOLDEN_JSON="\"$HERE/velest_golden.json\"")
++fi
++g++ -std=c++17 -O2 -Wall -Wextra \
++  -I "$BUILD/include" -I "$JSON_INCLUDE_DIR" -I "$RTNEURAL_DIR" \
++  -DRTNEURAL_USE_STL=1 -DRTNEURAL_DEFAULT_ALIGNMENT=16 "${VELEST_DEFS[@]}" \
++  -o "$BUILD/test_velocity_estimator" "$HERE/test_velocity_estimator.cpp"
++
+ "$BUILD/test_gait_reference" "$@"
++"$BUILD/test_velocity_estimator"
+ "$BUILD/test_command_filter"
+ "$BUILD/test_trick_motion"
+diff --git a/test/test_velocity_estimator.cpp b/test/test_velocity_estimator.cpp
+new file mode 100644
+index 0000000..6f46e98
+--- /dev/null
++++ b/test/test_velocity_estimator.cpp
+@@ -0,0 +1,97 @@
++// Host test for the velocity-estimator path and the command shaping: no ROS.
++//
++// Runs the estimator + actor exactly as the controller does (RTNeural on the
++// policy JSON, gather from the newest-first history, estimate appended) and
++// compares with the actions mjlab's float64 parity forward computed for the
++// same inputs (VELEST_GOLDEN_JSON, written by tools/make_velest_golden.py).
++#include <RTNeural/RTNeural.h>
++
++#include <cmath>
++#include <cstdio>
++#include <fstream>
++#include <vector>
++
++#include "neural_controller/command_filter.hpp"
++#include "neural_controller/velocity_estimator.hpp"
++
++using namespace neural_controller;
++
++static int failures = 0;
++#define CHECK(cond, ...)            \
++  do {                              \
++    if (!(cond)) {                  \
++      std::printf("FAIL: " __VA_ARGS__); \
++      std::printf("\n");            \
++      failures++;                   \
++    }                               \
++  } while (0)
++
++static void test_shaping() {
++  CommandShaping s;
++  s.enabled = true;
++  s.max_lin_speed = 0.3;
++  s.lin_deadzone = 0.03;
++  s.yaw_deadzone = 0.03;
++  double vx = 0.02, vy = 0.0, wz = 0.02;
++  s.apply(vx, vy, wz);
++  CHECK(vx == 0.0 && vy == 0.0 && wz == 0.0, "deadzone should zero (0.02, 0, 0.02)");
++  vx = 0.03; vy = 0.0; wz = -0.5;
++  s.apply(vx, vy, wz);
++  CHECK(std::abs(vx - 0.03) < 1e-12 && wz == -0.5, "0.03 m/s must pass the deadzone");
++  vx = 0.3; vy = 0.3; wz = 0.0;
++  s.apply(vx, vy, wz);
++  CHECK(std::abs(std::hypot(vx, vy) - 0.3) < 1e-9, "diagonal must be capped to 0.3 m/s");
++  CommandShaping off;
++  vx = 0.01; vy = 0.0; wz = 0.0;
++  off.apply(vx, vy, wz);
++  CHECK(vx == 0.01, "disabled shaping must pass through");
++}
++
++static void test_golden(const char *path) {
++  std::ifstream f(path);
++  nlohmann::json g;
++  f >> g;
++  const auto &policy = g["policy"];
++  auto actor = RTNeural::json_parser::parseJson<float>(policy, false);
++  auto est = RTNeural::json_parser::parseJson<float>(policy["velocity_estimator"], false);
++  const int history = static_cast<int>(policy["observation_history"]) *
++                      static_cast<int>(policy["single_observation_size"]);
++  VelocityEstimatorSpec spec;
++  parse_velocity_estimator(policy["velocity_estimator"], history,
++                           static_cast<int>(policy["in_shape"][1]), spec);
++  std::vector<float> est_in(spec.input_index.size()), actor_in(history + spec.output_size);
++  double worst = 0.0, worst_est = 0.0;
++  for (std::size_t n = 0; n < g["inputs"].size(); n++) {
++    std::vector<float> obs = g["inputs"][n].get<std::vector<float>>();
++    spec.gather(obs.data(), est_in.data());
++    est->forward(est_in.data());
++    const float *e = est->getOutputs();
++    std::copy(obs.begin(), obs.end(), actor_in.begin());
++    for (int i = 0; i < spec.output_size; i++) {
++      actor_in[spec.actor_lo + i] = e[i];
++      worst_est = std::max(worst_est, std::abs(e[i] - static_cast<double>(g["estimates"][n][i])));
++    }
++    actor->forward(actor_in.data());
++    const float *a = actor->getOutputs();
++    for (int i = 0; i < 12; i++) {
++      worst = std::max(worst, std::abs(a[i] - static_cast<double>(g["actions"][n][i])));
++    }
++  }
++  std::printf("velest golden: %zu samples, max |action err| %.2e, max |estimate err| %.2e\n",
++              g["inputs"].size(), worst, worst_est);
++  CHECK(worst < 1e-3, "action parity %.2e", worst);
++  CHECK(worst_est < 1e-4, "estimate parity %.2e", worst_est);
++}
++
++int main() {
++  test_shaping();
++#ifdef VELEST_GOLDEN_JSON
++  test_golden(VELEST_GOLDEN_JSON);
++#endif
++  if (failures) {
++    std::printf("%d failure(s)\n", failures);
++    return 1;
++  }
++  std::printf("velocity estimator + command shaping: all checks passed\n");
++  return 0;
++}

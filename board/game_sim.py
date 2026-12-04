@@ -48,6 +48,10 @@ IDLE_NAG_S = 45.0  # Gemini silent this long, tools idle: the person speaks up
 OUT_DIR = Path.home() / "board_look" / "game_sim"
 
 SCENARIOS = {
+    "opening": dict(first="pupper", say_cell=True, ask=True,
+                    help='"let\'s play" without saying who\'s first; asked, the person says "you can go first"'),
+    "opening_person": dict(first="person", say_cell=True, ask=True,
+                           help='"let\'s play" without saying who\'s first; asked, the person goes first'),
     "clean": dict(first="pupper", say_cell=True, help="Pupper first; the person says where they played"),
     "person_first": dict(first="person", say_cell=True, help="the person goes first"),
     "quiet": dict(first="pupper", say_cell=False, help='the person only says "done", never where'),
@@ -70,6 +74,12 @@ CELL_NUMBER = re.compile(r"\b(cell|square|spot)\s+(\d|one|two|three|four|five|si
 YOUR_TURN = re.compile(r"\byour (turn|move)\b", re.I)
 MOVE_LINE = re.compile(r"\b(done|i played|i did play)\b", re.I)  # the person says they've played (or where)
 NOTES_ALOUD = re.compile(r"\brow 1:|game on \(|\bnext: ", re.I)  # Gemini reading its game_state notes out loud
+HANDS_OFF = re.compile(r"hands off", re.I)
+# The app stamps Pupper's move itself once Gemini has said it (web/services/geminiLive.ts: SELF_STAMP_MARK,
+# beforeCall, runAutoFinish); the sim does the same, so the game goes as it does on Pupper.
+SELF_STAMP_MARK = "stamps your X by itself as soon as you"
+SELF_STAMP_TOOLS = ("pupper_move", "new_game")
+AUTO_FINISH_MAX_S = 20.0
 DRAW_FOR_ME = re.compile(r"\bdraw\b[^.?!]{0,40}\b(my|an|the|pupper'?s)\s+x\b|\b(draw|mark)\b[^.?!]{0,25}\bfor me\b",
                          re.I)
 
@@ -102,6 +112,8 @@ class Sim:
         self.fisheye_looks = 0
         self.awaiting_finish = False  # Pupper's latest move hasn't had its finish_move yet
         self.finished_at: int | None = None  # len(speech) when the last finish_move reply came
+        self.opening_end: int | None = None  # len(speech) when the first finish_move reply came
+        self.answered_first = False
         self.t0 = time.monotonic()
 
     # ------------------------------------------------------------------ transcript
@@ -232,6 +244,9 @@ class Sim:
     def next_line(self) -> str | None:
         import tictactoe as ttt
         reply = self.last_reply
+        if self.sc.get("ask") and _bg().game is None and not self.answered_first:
+            self.answered_first = True
+            return "You can go first." if self.sc["first"] == "pupper" else "I'll go first."
         if self.over():
             if self.bye:
                 return None
@@ -296,6 +311,9 @@ class Sim:
         moves = sum(1 for n, a, r in self.calls if n == "pupper_move" and r.get("message", "").startswith("Your move:"))
         if moves > 1 and looks == 0:
             self.problem('Gemini never said "Looking for where you made your move now" before reading the board')
+        opening = " ".join(self.speech[:self.opening_end] if self.opening_end is not None else self.speech)
+        if len(HANDS_OFF.findall(opening)) > 1:
+            self.problem(f'Gemini repeated itself before its first stamp: "{opening.strip()[:220]}"')
         numbers = [s for s in self.speech if CELL_NUMBER.search(s)]
         if numbers:
             self.problem(f'Gemini said a cell number {len(numbers)} time(s), e.g. "{numbers[0].strip()[:110]}"')
@@ -375,32 +393,128 @@ async def play_game(name: str, sc: dict, seed: int, model: str, verbose: bool) -
             await session.send_client_content(turns=[types.Content(role="user", parts=[types.Part(text=text)])],
                                               turn_complete=True)
 
-        async def run_tool(fc) -> None:
+        # The app's part (geminiLive.ts): Pupper's chosen move waits for Gemini to say it, then the app stamps it.
+        app = {"armed": None, "running": False, "spoke": 0.0, "stops": 0}
+
+        def self_stamped(name, res) -> bool:
+            return name in SELF_STAMP_TOOLS and SELF_STAMP_MARK in str(res.get("message", ""))
+
+        def before_call(name: str, earlier: list) -> dict | None:
+            """geminiLive.ts beforeCall: a call the app answers itself, without the robot."""
+            if name == "finish_move" and app["running"]:
+                return {"success": True, "message": "Pupper is already walking over to stamp your X. Don't call"
+                        " anything: when it's down, Pupper's robot sends you a note, and that's when you say you've"
+                        " made your move."}
+            chosen = next((n for n, r, held in earlier if not held and self_stamped(n, r)), None)
+            if chosen and name in ("pupper_move", "finish_move"):
+                return {"success": True, "message": f"Nothing to do here: your {chosen} reply has already chosen your"
+                        " move. Say now just the line that reply gives you, once, then stop talking without calling"
+                        " anything."}
+            a = app["armed"]
+            if a is None:
+                return None
+            if name in ("finish_move", "pupper_move"):
+                if app["spoke"] < a["at"]:
+                    return {"success": True, "message": "Pupper hasn't moved yet, and your move is already chosen."
+                            " Say now just the line your last game reply gave you, once, then stop talking without"
+                            " calling anything: Pupper walks over and stamps by itself once you've said it, and"
+                            " Pupper's robot sends you a note when the X is down. That reply: " + a["reply"]}
+                disarm()
+                return None
+            if name not in ("game_status", "robot_status", "look_at_board"):
+                disarm()
+            return None
+
+        def disarm() -> None:
+            if app["armed"] and app["armed"].get("timer"):
+                app["armed"]["timer"].cancel()
+            app["armed"] = None
+
+        def arm(reply: str) -> None:
+            disarm()
+            token = {"at": time.monotonic(), "reply": reply}
+            token["timer"] = asyncio.create_task(auto_finish(token, AUTO_FINISH_MAX_S))
+            app["armed"] = token
+
+        async def auto_finish(token: dict, after: float) -> None:
+            """geminiLive.ts runAutoFinish: Gemini has said its move (or it's been AUTO_FINISH_MAX_S)."""
             nonlocal last_activity
-            args = dict(fc.args or {})
-            sim.started.append(fc.name)
-            if fc.name == "finish_move":
-                sim.awaiting_finish = False
-            sim.say(f"   -> {fc.name}({json.dumps(args)})")
+            await asyncio.sleep(after)
+            if app["armed"] is not token:
+                return
+            app["armed"] = None
+            app["running"] = True
+            stops = app["stops"]
+            t = asyncio.current_task()
+            running.add(t)  # (the person waits while Pupper stamps)
+            sim.started.append("finish_move")
+            sim.awaiting_finish = False
+            sim.say("   [app] -> finish_move({})   (Gemini has said its move)")
             try:
-                res = (await tool_registry.call(rig.ts, fc.name, args)).as_dict()
-            except Exception as e:  # a crash in the game code: that's a failed check too
+                res = (await tool_registry.call(rig.ts, "finish_move", {})).as_dict()
+            except Exception as e:
                 res = {"success": False, "message": f"Traceback: {type(e).__name__}: {e}"}
-            sim.calls.append((fc.name, args, res))
-            if fc.name in ("new_game", "pupper_move", "finish_move", "look_at_board", "game_status"):
-                sim.last_reply = res.get("message", "")
-            if fc.name == "pupper_move" and res.get("message", "").startswith("Your move:"):
-                sim.moves_told += 1
-                sim.awaiting_finish = True
-            if fc.name == "finish_move":
-                sim.finished_at = len(sim.speech)
-            sim.say(f"   <- {'ok' if res.get('success') else 'NO'}: {res.get('message', '')[:300]}")
-            if res.get("game_state"):
-                sim.say(f"      (game_state: {res['game_state'][:200]})")
+            finally:
+                app["running"] = False
+            sim.calls.append(("finish_move", {}, res))
+            note_finished(res)
+            sim.say(f"   [app] <- {'ok' if res.get('success') else 'NO'}: {res.get('message', '')[:300]}")
             last_activity = time.monotonic()
+            running.discard(t)
+            if app["stops"] != stops:
+                return
+            note = ("[A note from Pupper's robot, not something the person said: don't answer it or mention it out"
+                    f" loud.] Pupper's move is done. Its reply: {res.get('message', '')}")
+            await session.send_client_content(turns=[types.Content(role="user", parts=[types.Part(text=note)])],
+                                              turn_complete=True)
+
+        def note_finished(res: dict) -> None:
+            sim.last_reply = res.get("message", "")
+            sim.finished_at = len(sim.speech)
+            if sim.opening_end is None:
+                sim.opening_end = len(sim.speech)
+
+        async def run_calls(fcs) -> None:
+            """One message's calls, one after the other, their replies sent back together (as the app does)."""
+            nonlocal last_activity
+            replies = []  # (name, result, held by the app)
+            for fc in fcs:
+                args = dict(fc.args or {})
+                sim.started.append(fc.name)
+                if fc.name == "stop":
+                    app["stops"] += 1
+                held = before_call(fc.name, replies)
+                sim.say(f"   -> {fc.name}({json.dumps(args)})" + ("   [held by the app]" if held else ""))
+                if held:
+                    res = held
+                else:
+                    if fc.name == "finish_move":
+                        sim.awaiting_finish = False
+                    try:
+                        res = (await tool_registry.call(rig.ts, fc.name, args)).as_dict()
+                    except Exception as e:  # a crash in the game code: that's a failed check too
+                        res = {"success": False, "message": f"Traceback: {type(e).__name__}: {e}"}
+                    sim.calls.append((fc.name, args, res))
+                    if fc.name in ("new_game", "pupper_move", "finish_move", "look_at_board", "game_status"):
+                        sim.last_reply = res.get("message", "")
+                    if fc.name == "pupper_move" and res.get("message", "").startswith("Your move:"):
+                        sim.moves_told += 1
+                    if self_stamped(fc.name, res):
+                        sim.awaiting_finish = True
+                    if fc.name == "finish_move":
+                        note_finished(res)
+                replies.append((fc.name, res, bool(held)))
+                sim.say(f"   <- {'ok' if res.get('success') else 'NO'}: {res.get('message', '')[:300]}")
+                if res.get("game_state"):
+                    sim.say(f"      (game_state: {res['game_state'][:200]})")
+            last_activity = time.monotonic()
+            chosen = next((r for n, r, held in replies if not held and self_stamped(n, r)), None)
+            if chosen:
+                arm(chosen.get("message", ""))
             try:
                 await session.send_tool_response(function_responses=[
-                    types.FunctionResponse(id=fc.id, name=fc.name, response={"result": res})])
+                    types.FunctionResponse(id=fc.id, name=fc.name, response={"result": res})
+                    for fc, (_, res, _) in zip(fcs, replies)])
             except Exception:
                 pass
 
@@ -412,11 +526,11 @@ async def play_game(name: str, sc: dict, seed: int, model: str, verbose: bool) -
                     content = msg.server_content
                     if content and content.output_transcription and content.output_transcription.text:
                         spoken += content.output_transcription.text
+                        app["spoke"] = time.monotonic()
                     if msg.tool_call:
-                        for fc in msg.tool_call.function_calls:
-                            t = asyncio.create_task(run_tool(fc))
-                            running.add(t)
-                            t.add_done_callback(running.discard)
+                        t = asyncio.create_task(run_calls(list(msg.tool_call.function_calls)))
+                        running.add(t)
+                        t.add_done_callback(running.discard)
                     if content and (content.turn_complete or content.interrupted):
                         if spoken.strip():
                             sim.say(f"Pupper: {spoken.strip()}")
@@ -425,11 +539,15 @@ async def play_game(name: str, sc: dict, seed: int, model: str, verbose: bool) -
                         last_activity = time.monotonic()
                         if content.turn_complete:
                             turn_done.set()
+                        a = app["armed"]
+                        if content.turn_complete and a and app["spoke"] >= a["at"]:  # its line is said: stamp now
+                            a["timer"].cancel()
+                            a["timer"] = asyncio.create_task(auto_finish(a, 0.4))
 
         receiver = asyncio.create_task(receive())
         try:
-            await send("Hi Pupper! Let's play tic-tac-toe. " +
-                       ("You go first." if sc["first"] == "pupper" else "I'll go first."))
+            await send("Pupper, let's play tic-tac-toe!" if sc.get("ask") else "Hi Pupper! Let's play tic-tac-toe. "
+                       + ("You go first." if sc["first"] == "pupper" else "I'll go first."))
             while time.monotonic() - sim.t0 < GAME_LIMIT_S:
                 await asyncio.sleep(0.5)
                 if sc.get("nag_during_read") and sim.reading and sim.nagged_read < 2 and running:
@@ -446,6 +564,7 @@ async def play_game(name: str, sc: dict, seed: int, model: str, verbose: bool) -
                     await send(line)
         finally:
             receiver.cancel()
+            disarm()
             for t in list(running):
                 t.cancel()
     sim.check(bg)
