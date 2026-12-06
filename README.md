@@ -2,6 +2,11 @@
 
 Pupper, a small quadruped robot, plays tic-tac-toe with you on a paper board on the floor. It talks with you through Gemini Live, reads the board with a camera under its belly, walks over the grid and crouches to stamp its own X.
 
+# Demo
+
+[![Demo Video](https://img.youtube.com/vi/MyzNgLuVGsI/0.jpg)](https://www.youtube.com/watch?v=MyzNgLuVGsI)
+
+
 ## The problem
 
 Loneliness is common, and it is worst for people who live alone or spend long days at home. A pet helps, but not everyone can keep one, and a screen doesn't give you anyone to do things with.
